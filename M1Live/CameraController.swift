@@ -4,6 +4,8 @@ import Network
 import NetworkExtension
 import Photos
 import UIKit
+import AVFoundation
+import ImageIO
 
 /// 相机上的一张照片（GetFileList 的一条）。
 struct CameraPhoto: Identifiable {
@@ -11,7 +13,13 @@ struct CameraPhoto: Identifiable {
     let date: String
     let filetype: String
     let protectStatus: String
+    var pairedPath: String? = nil // GetMLFileList 条目可能直接给出配对视频路径
+    var fromMLList: Bool = false // 来自 GetMLFileList（相机已选/动图列表）
     var id: String { path + "|" + date }
+    /// 配对键：去扩展名的文件名小写，同名 JPG+MP4/MOV 靠它配对。
+    var stem: String {
+        ((path as NSString).lastPathComponent as NSString).deletingPathExtension.lowercased()
+    }
     var fileName: String { (path as NSString).lastPathComponent }
     var isVideo: Bool {
         let ext = (path as NSString).pathExtension.lowercased()
@@ -65,6 +73,8 @@ final class CameraController: NSObject, ObservableObject {
     private enum Keys {
         static let pairingKey = "m1.pairingKey"
         static let token = "m1.token"
+        static let seenFiles = "m1.seenFiles"
+        static let baselineDone = "m1.baselineDone"
     }
 
     private static let serviceUUID = CBUUID(string: "41106DD9-25AD-477B-A884-5038B6DE4649")
@@ -211,8 +221,43 @@ final class CameraController: NSObject, ObservableObject {
     func shoot() {
         guard isLive, !isRemotePaused, !commandInFlight else { return }
         statusText = "拍摄中…"
-        sendCommand("RCDoShooting", params: [:]) { [weak self] success in
-            self?.statusText = success ? "已拍摄" : "拍摄命令失败，请重试"
+        let surplusBefore = surplusPhotos
+        // 实测：相机实际拍上但回执可能超时/非 200。宽容判定：
+        // 任意响应都先不当失败，超时后查 GetCameraStatus 剩余张数是否减少。
+        performHTTP("RCDoShooting", params: [:], timeout: 15) { [weak self] data in
+            guard let self = self else { return }
+            if let data = data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               Self.intValue(obj["code"]) == 200 {
+                self.statusText = "已拍摄"
+                return
+            }
+            self.verifyShot(surplusBefore: surplusBefore, attemptsLeft: 3)
+        }
+    }
+
+    private func verifyShot(surplusBefore: Int?, attemptsLeft: Int) {
+        performHTTP("GetCameraStatus", params: [:], timeout: 5) { [weak self] data in
+            guard let self = self else { return }
+            var surplus: Int?
+            if let data = data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                surplus = Self.intValue(obj["SurplusPhotoCnts"])
+                if let battery = Self.intValue(obj["batteryLevel"]) { self.batteryLevel = battery }
+                if let surplus = surplus { self.surplusPhotos = surplus }
+            }
+            if let before = surplusBefore, let now = surplus, now < before {
+                self.statusText = "已拍摄"
+            } else if attemptsLeft > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    self.verifyShot(surplusBefore: surplusBefore, attemptsLeft: attemptsLeft - 1)
+                }
+            } else if surplus != nil {
+                // 相机有响应但张数没变：命令已送达，不误报失败
+                self.statusText = "拍摄命令已发送（相机未确认张数变化）"
+            } else {
+                self.statusText = "拍摄命令失败，请重试"
+            }
         }
     }
 
@@ -366,6 +411,8 @@ final class CameraController: NSObject, ObservableObject {
                 self.isBusy = false
                 self.isLive = true
                 self.statusText = "已连接，等待取景画面…"
+                // 打开软件连上就自动接收：相机点发送/新拍的文件自动进相册
+                self.setReceiveMode(true)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
                     guard let self = self, self.isLive, self.frameImage == nil else { return }
                     self.udpQueue.async {
@@ -626,8 +673,8 @@ final class CameraController: NSObject, ObservableObject {
         sendCommand("RCStopRemoteCtl", params: [:]) { _ in completion() }
     }
 
-    private func resumeRemoteIfNeeded() {
-        guard isLive, isRemotePaused, !photosOpen, !receiveModeOn else { return }
+    private func resumeRemoteIfNeeded(force: Bool = false) {
+        guard isLive, isRemotePaused, !photosOpen, force || !receiveModeOn else { return }
         isRemotePaused = false
         statusText = "正在恢复实时取景…"
         startUDP()
@@ -648,7 +695,7 @@ final class CameraController: NSObject, ObservableObject {
     func closePhotos() {
         photosOpen = false
         thumbnailGeneration += 1
-        resumeRemoteIfNeeded()
+        if downloadingPhotoID == nil { resumeRemoteIfNeeded(force: true) }
     }
 
     func loadMorePhotos() {
@@ -684,9 +731,12 @@ final class CameraController: NSObject, ObservableObject {
         }
     }
 
-    /// GetFileList，range 为 1-based inclusive。失败回调 nil。
-    private func fetchFileList(start: Int, end: Int, completion: @escaping ([CameraPhoto]?) -> Void) {
-        performHTTP("GetFileList",
+    /// GetFileList / GetMLFileList，range 为 1-based inclusive。失败回调 nil。
+    /// GetMLFileList 为固件命令表中的动图/已选发送列表，条目格式按 GetFileList 推导，
+    /// 并兼容条目里直接带配对视频路径的字段名。
+    private func fetchFileList(start: Int, end: Int, command: String = "GetFileList",
+                               completion: @escaping ([CameraPhoto]?) -> Void) {
+        performHTTP(command,
                     params: ["range_start": "\(start)", "range_end": "\(end)", "filetype": "all"],
                     timeout: 15) { data in
             guard let data = data,
@@ -698,10 +748,14 @@ final class CameraController: NSObject, ObservableObject {
             let items = obj["data"] as? [[String: Any]] ?? []
             let list = items.compactMap { item -> CameraPhoto? in
                 guard let path = Self.stringValue(item["path"]), !path.isEmpty else { return nil }
+                let pairedKeys = ["movPath", "videoPath", "moviePath", "clipPath",
+                                  "pairedPath", "livePath", "mp4Path"]
                 return CameraPhoto(path: path,
                                    date: Self.stringValue(item["date"]) ?? "",
                                    filetype: Self.stringValue(item["filetype"]) ?? "",
-                                   protectStatus: Self.stringValue(item["protectStatus"]) ?? "")
+                                   protectStatus: Self.stringValue(item["protectStatus"]) ?? "",
+                                   pairedPath: pairedKeys.lazy.compactMap { Self.stringValue(item[$0]) }.first,
+                                   fromMLList: command == "GetMLFileList")
             }
             completion(list)
         }
@@ -736,36 +790,165 @@ final class CameraController: NSObject, ObservableObject {
             guard let self = self else { return }
             self.downloadingPhotoID = nil
             self.downloadProgress = 0
+            if ok { self.markSeen([photo]) }
             self.photoStatusText = ok ? "已保存到相册：\(photo.fileName)" : message
         }
     }
 
-    /// 下载 Original 并存入相册。completion(ok, 失败原因)。
-    private func downloadOriginal(_ photo: CameraPhoto, completion: @escaping (Bool, String) -> Void) {
+    /// 下载 Original 原始数据。completion(data)。
+    private func downloadData(_ photo: CameraPhoto, completion: @escaping (Data?) -> Void) {
         performHTTP("GetFile",
                     params: ["path": photo.path, "date": photo.date, "resulotion": "Original"],
                     timeout: 180,
                     progress: { [weak self] fraction in
                         DispatchQueue.main.async { self?.downloadProgress = fraction }
-                    }) { [weak self] data in
-            guard let self = self else { return }
-            guard let data = data, !data.isEmpty,
-                  photo.isVideo || UIImage(data: data) != nil else {
-                completion(false, "下载失败：相机没返回图片数据")
+                    }) { data in
+            completion(data.flatMap { $0.isEmpty ? nil : $0 })
+        }
+    }
+
+    /// 下载一组文件（单图 / 单视频 / 动图照片+视频配对）并存入相册。
+    private func downloadGroup(_ group: [CameraPhoto], completion: @escaping (Bool, String) -> Void) {
+        var datas: [(CameraPhoto, Data)] = []
+        func next(_ index: Int) {
+            if index >= group.count {
+                saveGroup(datas, completion: completion)
                 return
             }
-            self.saveToPhotoLibrary(data: data, isVideo: photo.isVideo) { ok, message in
-                completion(ok, message)
+            let photo = group[index]
+            downloadData(photo) { [weak self] data in
+                guard let self = self else { return }
+                guard let data = data, photo.isVideo || UIImage(data: data) != nil else {
+                    completion(false, "下载失败：相机没返回 \(photo.fileName) 数据")
+                    return
+                }
+                datas.append((photo, data))
+                next(index + 1)
+            }
+        }
+        next(0)
+    }
+
+    /// 下载 Original 并存入相册。completion(ok, 失败原因)。
+    private func downloadOriginal(_ photo: CameraPhoto, completion: @escaping (Bool, String) -> Void) {
+        // 手动下载时若列表里有同名配对文件，按动图整组下载
+        let pair = photos.filter { $0.stem == photo.stem && $0.id != photo.id }
+        downloadGroup(pair.isEmpty ? [photo] : [photo] + pair, completion: completion)
+    }
+
+    private func saveGroup(_ datas: [(CameraPhoto, Data)], completion: @escaping (Bool, String) -> Void) {
+        let image = datas.first { !$0.0.isVideo }
+        let video = datas.first { $0.0.isVideo }
+        if let image = image, let video = video, datas.count >= 2 {
+            saveLivePhoto(imageData: image.1, videoData: video.1,
+                          videoExt: (video.0.path as NSString).pathExtension.lowercased()) { ok, message in
+                if ok { completion(true, ""); return }
+                // 合成失败不丢文件：照片和视频分别存入相册
+                self.saveToPhotoLibrary(data: image.1, isVideo: false) { ok1, _ in
+                    self.saveToPhotoLibrary(data: video.1, isVideo: true) { ok2, _ in
+                        completion(ok1 && ok2,
+                                   ok1 && ok2 ? "" : "动图合成失败（\(message)），且分别保存也失败")
+                    }
+                }
+            }
+        } else if let only = datas.first {
+            saveToPhotoLibrary(data: only.1, isVideo: only.0.isVideo, completion: completion)
+        } else {
+            completion(false, "没有可保存的数据")
+        }
+    }
+
+    /// 动图合成 Live Photo：照片写 MakerApple content identifier，
+    /// 视频转 MOV 并写 com.apple.quicktime.content.identifier（与原包
+    /// LivePhotoBuilder/MovieWriter 的 contentIdentifier 做法一致），
+    /// 再用 PHAssetCreationRequest 的 photo + pairedVideo 资源存入相册。
+    private func saveLivePhoto(imageData: Data, videoData: Data, videoExt: String,
+                               completion: @escaping (Bool, String) -> Void) {
+        let identifier = UUID().uuidString
+        guard let photoData = Self.jpegWithContentIdentifier(imageData, identifier: identifier) else {
+            completion(false, "照片无法写入 Live Photo 标识")
+            return
+        }
+        let tmp = FileManager.default.temporaryDirectory
+        let srcURL = tmp.appendingPathComponent("m1live-\(identifier).\(videoExt.isEmpty ? "mp4" : videoExt)")
+        let dstURL = tmp.appendingPathComponent("m1live-\(identifier).mov")
+        do { try videoData.write(to: srcURL) } catch {
+            completion(false, "视频临时文件写入失败")
+            return
+        }
+        let asset = AVURLAsset(url: srcURL)
+        guard let export = AVAssetExportSession(asset: asset,
+                                                presetName: AVAssetExportPresetHighestQuality) else {
+            completion(false, "视频无法导出")
+            return
+        }
+        let item = AVMutableMetadataItem()
+        item.keySpace = .quickTimeMetadata
+        item.key = AVMetadataKey.quickTimeMetadataKeyContentIdentifier as NSString
+        item.value = identifier as NSString
+        item.dataType = kCMMetadataBaseDataType_UTF8 as String
+        export.metadata = [item]
+        export.outputURL = dstURL
+        export.outputFileType = .mov
+        export.shouldOptimizeForNetworkUse = false
+        export.exportAsynchronously { [weak self] in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                defer {
+                    try? FileManager.default.removeItem(at: srcURL)
+                    try? FileManager.default.removeItem(at: dstURL)
+                }
+                guard export.status == .completed,
+                      let movData = try? Data(contentsOf: dstURL) else {
+                    completion(false, "视频导出失败")
+                    return
+                }
+                self.requestPhotoAuthorization { ok, message in
+                    guard ok else { completion(false, message); return }
+                    PHPhotoLibrary.shared().performChanges({
+                        let request = PHAssetCreationRequest.forAsset()
+                        request.addResource(with: .photo, data: photoData, options: nil)
+                        request.addResource(with: .pairedVideo, data: movData, options: nil)
+                    }) { success, error in
+                        DispatchQueue.main.async {
+                            completion(success, success ? ""
+                                       : "Live Photo 保存失败：\(error?.localizedDescription ?? "未知错误")")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static func jpegWithContentIdentifier(_ data: Data, identifier: String) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let type = CGImageSourceGetType(source) else { return nil }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, type, 1, nil) else { return nil }
+        var properties = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]) ?? [:]
+        var makerApple = (properties[kCGImagePropertyMakerAppleDictionary as String] as? [String: Any]) ?? [:]
+        makerApple["17"] = identifier
+        properties[kCGImagePropertyMakerAppleDictionary as String] = makerApple
+        CGImageDestinationAddImageFromSource(dest, source, 0, properties as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
+    }
+
+    private func requestPhotoAuthorization(completion: @escaping (Bool, String) -> Void) {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            DispatchQueue.main.async {
+                if status == .authorized || status == .limited {
+                    completion(true, "")
+                } else {
+                    completion(false, "相册权限被拒绝，请到系统设置里允许 M1Live 添加照片")
+                }
             }
         }
     }
 
     private func saveToPhotoLibrary(data: Data, isVideo: Bool, completion: @escaping (Bool, String) -> Void) {
-        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
-            guard status == .authorized || status == .limited else {
-                DispatchQueue.main.async { completion(false, "相册权限被拒绝，请到系统设置里允许 M1Live 添加照片") }
-                return
-            }
+        requestPhotoAuthorization { ok, message in
+            guard ok else { completion(false, message); return }
             PHPhotoLibrary.shared().performChanges({
                 let request = PHAssetCreationRequest.forAsset()
                 request.addResource(with: isVideo ? .video : .photo, data: data, options: nil)
@@ -778,81 +961,123 @@ final class CameraController: NSObject, ObservableObject {
     }
 
     // MARK: 接收模式
+    //
+    // 区分机制（避免全量下载，又能收到相机已选发送的文件）：
+    // - GetFileList：首次连接只登记已有文件（持久化），之后新出现的文件才下载。
+    // - GetMLFileList：固件的动图/已选发送列表，条目视为相机点发送的目标，
+    //   只要没接收过（持久化记录）就下载，包括首次连接时已在列表里的。
+    // - 已接收记录跨连接持久化，重复打开软件不会重复下载。
+    // 轮询在取景时后台进行；真正下载时才暂停取景，下完自动恢复。
 
-    /// 开关接收模式：开启后暂停取景、定时轮询，相机新拍的照片自动进相册。
+    private func markSeen(_ list: [CameraPhoto]) {
+        seenPhotoKeys.formUnion(list.map { $0.id })
+        UserDefaults.standard.set(Array(seenPhotoKeys), forKey: Keys.seenFiles)
+    }
+
+    /// 开关接收模式：连接成功后默认自动开启。
     func setReceiveMode(_ on: Bool) {
         guard on != receiveModeOn else { return }
         if on {
             guard isLive else { return }
             receiveModeOn = true
-            receiveBaselineDone = false
-            seenPhotoKeys.removeAll()
+            seenPhotoKeys = Set(UserDefaults.standard.stringArray(forKey: Keys.seenFiles) ?? [])
+            receiveBaselineDone = UserDefaults.standard.bool(forKey: Keys.baselineDone)
             receiveRetryCounts.removeAll()
-            receiveStatusText = "接收模式开启中，正在登记相机现有照片…"
-            pauseRemote { [weak self] in
-                guard let self = self, self.receiveModeOn else { return }
-                self.pollForNewPhotos()
-                self.receiveTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
-                    self?.pollForNewPhotos()
-                }
+            receiveStatusText = "自动接收中：相机点发送或新拍的照片/动图会自动进相册（已收到 \(receivedCount) 个）"
+            pollForNewPhotos()
+            receiveTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
+                self?.pollForNewPhotos()
             }
         } else {
             receiveModeOn = false
             receiveTimer?.invalidate()
             receiveTimer = nil
-            receiveStatusText = receivedCount > 0 ? "接收已关闭，本次共收到 \(receivedCount) 张" : "接收已关闭"
+            receiveStatusText = receivedCount > 0 ? "接收已关闭，本次共收到 \(receivedCount) 个" : "接收已关闭"
             resumeRemoteIfNeeded()
         }
     }
 
     private func pollForNewPhotos() {
-        guard receiveModeOn, isLive, !pollInFlight, downloadingPhotoID == nil else { return }
+        guard receiveModeOn, isLive, !pollInFlight, downloadingPhotoID == nil, !photosOpen else { return }
         pollInFlight = true
         fetchFileList(start: 1, end: Self.receiveScanLimit) { [weak self] list in
             guard let self = self else { return }
-            self.pollInFlight = false
-            guard self.receiveModeOn else { return }
+            guard self.receiveModeOn else { self.pollInFlight = false; return }
             guard let list = list else {
-                self.receiveStatusText = "接收中：读取相机照片失败，稍后自动重试（已收到 \(self.receivedCount) 张）"
+                self.pollInFlight = false
+                self.receiveStatusText = "自动接收中：读取相机文件失败，稍后自动重试（已收到 \(self.receivedCount) 个）"
                 return
             }
-            if !self.receiveBaselineDone {
-                // 首次开启只登记现有照片，不下载，避免把整卡全下下来
-                self.seenPhotoKeys = Set(list.map { $0.id })
-                self.receiveBaselineDone = true
-                self.receiveStatusText = "接收中：在相机上拍照/点发送，新照片会自动进相册（已收到 \(self.receivedCount) 张）"
-                return
+            self.fetchFileList(start: 1, end: Self.receiveScanLimit,
+                               command: "GetMLFileList") { [weak self] mlList in
+                guard let self = self else { return }
+                self.pollInFlight = false
+                guard self.receiveModeOn else { return }
+                self.handlePoll(fileList: list, mlList: mlList ?? [])
             }
-            let fresh = list.filter {
-                !self.seenPhotoKeys.contains($0.id) && (self.receiveRetryCounts[$0.id] ?? 0) < 3
-            }
-            if fresh.isEmpty {
-                self.receiveStatusText = "接收中：在相机上拍照/点发送，新照片会自动进相册（已收到 \(self.receivedCount) 张）"
-                return
-            }
-            self.receiveNewPhotos(fresh)
         }
     }
 
-    /// 逐张串行下载新照片到相册。
-    private func receiveNewPhotos(_ queue: [CameraPhoto]) {
-        guard receiveModeOn, let photo = queue.first else { return }
-        downloadingPhotoID = photo.id
-        downloadProgress = 0
-        receiveStatusText = "正在接收 \(photo.fileName)…（已收到 \(receivedCount) 张）"
-        downloadOriginal(photo) { [weak self] ok, message in
-            guard let self = self else { return }
-            self.downloadingPhotoID = nil
-            self.downloadProgress = 0
-            if ok {
-                self.seenPhotoKeys.insert(photo.id)
-                self.receivedCount += 1
-                self.receiveStatusText = "已收到 \(photo.fileName)，共 \(self.receivedCount) 张，继续接收中…"
-            } else {
-                self.receiveRetryCounts[photo.id, default: 0] += 1
-                self.receiveStatusText = "接收 \(photo.fileName) 失败：\(message)（已收到 \(self.receivedCount) 张）"
+    private func handlePoll(fileList: [CameraPhoto], mlList: [CameraPhoto]) {
+        if !receiveBaselineDone {
+            // 首次只登记普通列表已有文件，不全量下载；ML 列表仍按已选发送处理
+            markSeen(fileList)
+            receiveBaselineDone = true
+            UserDefaults.standard.set(true, forKey: Keys.baselineDone)
+        }
+        // 合并两表并按 stem 配对（同名 JPG+MP4/MOV 为一组动图）
+        var byID: [String: CameraPhoto] = [:]
+        for photo in fileList + mlList {
+            if byID[photo.id] == nil || photo.fromMLList { byID[photo.id] = photo }
+            if let paired = photo.pairedPath {
+                let mate = CameraPhoto(path: paired, date: photo.date,
+                                       filetype: "", protectStatus: "",
+                                       fromMLList: photo.fromMLList)
+                if byID[mate.id] == nil { byID[mate.id] = mate }
             }
-            self.receiveNewPhotos(Array(queue.dropFirst()))
+        }
+        var groups: [String: [CameraPhoto]] = [:]
+        for photo in byID.values { groups[photo.stem, default: []].append(photo) }
+        let freshGroups = groups.values.filter { group in
+            group.contains {
+                !seenPhotoKeys.contains($0.id) && (receiveRetryCounts[$0.id] ?? 0) < 3
+            }
+        }.sorted { ($0.first?.date ?? "") < ($1.first?.date ?? "") }
+        if freshGroups.isEmpty {
+            receiveStatusText = "自动接收中：相机点发送或新拍的照片/动图会自动进相册（已收到 \(receivedCount) 个）"
+            return
+        }
+        receiveGroups(freshGroups)
+    }
+
+    /// 逐组串行下载到相册；下载期间暂停取景，全部下完自动恢复。
+    private func receiveGroups(_ queue: [[CameraPhoto]]) {
+        guard receiveModeOn, let group = queue.first else {
+            resumeRemoteIfNeeded(force: true)
+            return
+        }
+        pauseRemote { [weak self] in
+            guard let self = self, self.receiveModeOn else { return }
+            let name = group.first?.fileName ?? ""
+            self.downloadingPhotoID = group.first?.id
+            self.downloadProgress = 0
+            self.receiveStatusText = group.count > 1
+                ? "正在接收动图 \(name)…（已收到 \(self.receivedCount) 个）"
+                : "正在接收 \(name)…（已收到 \(self.receivedCount) 个）"
+            self.downloadGroup(group) { [weak self] ok, message in
+                guard let self = self else { return }
+                self.downloadingPhotoID = nil
+                self.downloadProgress = 0
+                if ok {
+                    self.markSeen(group)
+                    self.receivedCount += 1
+                    self.receiveStatusText = "已收到 \(name)，共 \(self.receivedCount) 个，继续自动接收中…"
+                } else {
+                    for photo in group { self.receiveRetryCounts[photo.id, default: 0] += 1 }
+                    self.receiveStatusText = "接收 \(name) 失败：\(message)（已收到 \(self.receivedCount) 个）"
+                }
+                self.receiveGroups(Array(queue.dropFirst()))
+            }
         }
     }
 

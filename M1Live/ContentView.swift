@@ -19,7 +19,7 @@ struct ContentView: View {
                             Image(systemName: camera.receiveModeOn ? "square.and.arrow.down" : "camera")
                                 .font(.largeTitle)
                                 .foregroundColor(.gray)
-                            Text(camera.receiveModeOn ? "接收图片中，取景已暂停"
+                            Text(camera.receiveModeOn ? "自动接收中，等待取景画面"
                                  : camera.isRemotePaused ? "取景已暂停" : "暂无画面")
                                 .foregroundColor(.gray)
                         }
@@ -77,7 +77,7 @@ struct ContentView: View {
                         .buttonStyle(.bordered)
 
                         Button(action: { camera.setReceiveMode(!camera.receiveModeOn) }) {
-                            Label(camera.receiveModeOn ? "停止接收" : "接收图片",
+                            Label(camera.receiveModeOn ? "自动接收中" : "接收图片",
                                   systemImage: camera.receiveModeOn ? "stop.circle" : "square.and.arrow.down")
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)
