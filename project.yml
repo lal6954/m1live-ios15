@@ -1,0 +1,33 @@
+name: M1Live
+options:
+  bundleIdPrefix: local.m1film
+  deploymentTarget:
+    iOS: "15.5"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "15.5"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  M1Live:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.5"
+    sources:
+      - path: M1Live
+        excludes:
+          - "Info.plist"
+          - "M1Live.entitlements"
+    # 注意：不要加 info:/entitlements: 块，XcodeGen 会用 properties 覆写手写 plist，
+    # 导致权限说明丢失。Info.plist 与 entitlements 只通过下面 build settings 引用。
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.m1film.live
+        PRODUCT_NAME: M1Live
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_FILE: M1Live/Info.plist
+        CODE_SIGN_ENTITLEMENTS: M1Live/M1Live.entitlements
+        GENERATE_INFOPLIST_FILE: "NO"
+        ENABLE_PREVIEWS: "NO"
