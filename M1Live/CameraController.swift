@@ -400,6 +400,8 @@ final class CameraController: NSObject, ObservableObject {
             case ">": result += "%3E"
             case "#": result += "%23"
             case "+": result += "%2B"
+            case "{": result += "%7B"
+            case "}": result += "%7D"
             default: result.append(ch)
             }
         }
@@ -432,6 +434,7 @@ final class CameraController: NSObject, ObservableObject {
             request.timeoutInterval = timeout
             let config = URLSessionConfiguration.ephemeral
             config.waitsForConnectivity = false
+            config.allowsCellularAccess = false
             config.timeoutIntervalForRequest = timeout
             config.timeoutIntervalForResource = timeout
             let semaphore = DispatchSemaphore(value: 0)
