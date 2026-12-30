@@ -212,12 +212,14 @@ final class CameraController: NSObject, ObservableObject {
             sendCommand("RCStopRemoteCtl", params: [:]) { _ in }
         }
         stopUDP()
+        if isWiFiOn {
+            // 只关相机热点解锁，不删手机已保存的 WiFi 配置（joinOnce=false），
+            // 否则下次连接又要输密码。热点关后手机会自动切回原 WiFi。
+            sendCommand("CloseAP", params: [:]) { _ in }
+        }
         isWiFiOn = false
         wifiOpening = false
         pendingAfterWiFi = nil
-        if let ssid = cameraSSID {
-            NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
-        }
         if let peripheral = peripheral {
             central?.cancelPeripheralConnection(peripheral)
         }
@@ -408,11 +410,13 @@ final class CameraController: NSObject, ObservableObject {
         readBLE("41106da6")
     }
 
-    /// 传完关 WiFi 回待机：先发固件命令 CloseAP 关热点（尽力而为，热点关了
-    /// 响应可能回不来），再移除手机的 hotspot 配置，相机解锁回正常界面。
+    /// 传完关 WiFi 回待机：发固件命令 CloseAP 关热点（尽力而为，热点关了
+    /// 响应可能回不来），相机解锁回正常界面。
+    /// 注意：不要 removeConfiguration 删手机已保存的 WiFi 配置
+    /// （joinOnce=false），删了下次连接又要输密码；保留配置后下次
+    /// apply 静默加入。热点关闭后手机会自动切回原 WiFi。
     private func closeWiFiToStandby() {
         guard isWiFiOn || wifiOpening else { return }
-        let ssid = cameraSSID
         isWiFiOn = false
         wifiOpening = false
         pendingAfterWiFi = nil
@@ -422,9 +426,6 @@ final class CameraController: NSObject, ObservableObject {
         receiveTimer = nil
         sendCommand("CloseAP", params: [:]) { _ in }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            if let ssid = ssid {
-                NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
-            }
             guard let self = self, self.isLive, !self.isRemoteOn else { return }
             self.statusText = "待机中（相机可正常操作）：相机上选照片/动图发送，或点「接收图片」"
             self.receiveStatusText = "待机自动接收已开（已收到 \(self.receivedCount) 个），传输时相机短暂锁定，传完自动解锁"
