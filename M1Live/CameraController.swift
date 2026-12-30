@@ -44,6 +44,11 @@ final class CameraController: NSObject, ObservableObject {
     @Published var isRemoteOn: Bool = false // 遥控取景中（相机屏幕锁定）；默认连接不进遥控
     @Published var isWiFiOn: Bool = false // 相机 WiFi 热点已开（此时相机屏幕锁定）；待机时为 false，相机可正常操作
     @Published var frameImage: UIImage?
+    /// 相机当前对焦位置（归一化 0...1）。协议状态块已知键只有 FocusMode/FocusSupport，
+    /// 没有对焦坐标（见 PROTOCOL.md 第 4 节）；若固件实际带坐标字段则解析为精确值，
+    /// 否则为 nil，界面在中心画绿点表示中心对焦，不假装精确。
+    @Published var focusPoint: CGPoint?
+    @Published var focusPointIsExact: Bool = false
     @Published var batteryLevel: Int?
     @Published var surplusPhotos: Int?
     @Published var hasSavedPairing: Bool = UserDefaults.standard.string(forKey: Keys.token) != nil
@@ -390,11 +395,11 @@ final class CameraController: NSObject, ObservableObject {
         wifiOpening = false
         pendingAfterWiFi = nil
         idlePolls = 0
-        receiveModeOn = true // 已武装：相机事件或点「接收图片」即临时开 WiFi 收
+        receiveModeOn = false // 默认手动：打开 App/连接后不自动接收、不传输数据
         seenPhotoKeys = Set(UserDefaults.standard.stringArray(forKey: Keys.seenFiles) ?? [])
         receiveBaselineDone = UserDefaults.standard.bool(forKey: Keys.baselineDone)
-        statusText = "待机中（相机可正常操作）：相机上选照片/动图发送，或点「接收图片」"
-        receiveStatusText = "待机自动接收已开（已收到 \(receivedCount) 个），传输时相机短暂锁定，传完自动解锁"
+        statusText = "待机中（相机可正常操作）：点「接收图片」才开始接收"
+        receiveStatusText = "手动接收（已收到 \(receivedCount) 个），点「接收图片」后临时开 WiFi 传输"
     }
 
     /// 临时开 WiFi 传输：读 a6 凭据 -> 写 a5 ON -> 加入 -> HTTP 就绪后执行 action。
@@ -417,6 +422,7 @@ final class CameraController: NSObject, ObservableObject {
     /// apply 静默加入。热点关闭后手机会自动切回原 WiFi。
     private func closeWiFiToStandby() {
         guard isWiFiOn || wifiOpening else { return }
+        receiveModeOn = false // 传输会话结束回手动，af 事件不再自动触发下一次传输
         isWiFiOn = false
         wifiOpening = false
         pendingAfterWiFi = nil
@@ -427,12 +433,12 @@ final class CameraController: NSObject, ObservableObject {
         sendCommand("CloseAP", params: [:]) { _ in }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             guard let self = self, self.isLive, !self.isRemoteOn else { return }
-            self.statusText = "待机中（相机可正常操作）：相机上选照片/动图发送，或点「接收图片」"
-            self.receiveStatusText = "待机自动接收已开（已收到 \(self.receivedCount) 个），传输时相机短暂锁定，传完自动解锁"
+            self.statusText = "待机中（相机可正常操作）：点「接收图片」才开始接收"
+            self.receiveStatusText = "手动接收（已收到 \(self.receivedCount) 个），点「接收图片」后临时开 WiFi 传输"
         }
     }
 
-    /// 相机事件/用户点接收触发一次传输会话。
+    /// 仅用户点「接收图片」触发一次传输会话（af 事件只在已点接收时才续传）。
     func triggerReceive() {
         guard isLive, !isRemoteOn else { return }
         receiveModeOn = true
@@ -477,7 +483,8 @@ final class CameraController: NSObject, ObservableObject {
                 self.idlePolls = 0
                 let action = self.pendingAfterWiFi
                 self.pendingAfterWiFi = nil
-                if let action = action { action() } else { self.pollForNewPhotos() }
+                if let action = action { action() }
+                else if self.receiveModeOn { self.pollForNewPhotos() }
             } else if attemptsLeft > 0 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                     self.waitForCameraHTTP(attemptsLeft: attemptsLeft - 1)
@@ -534,6 +541,8 @@ final class CameraController: NSObject, ObservableObject {
         isRemotePaused = false
         stopUDP()
         frameImage = nil
+        focusPoint = nil
+        focusPointIsExact = false
         externalImageView?.image = nil
         statusText = "正在退出取景并关 WiFi…"
         sendCommand("RCStopRemoteCtl", params: [:]) { [weak self] _ in
@@ -621,6 +630,13 @@ final class CameraController: NSObject, ObservableObject {
         }
     }
 
+    private static func doubleValue(_ value: Any?) -> Double? {
+        if let double = value as? Double { return double }
+        if let int = value as? Int { return Double(int) }
+        if let string = value as? String { return Double(string) }
+        return nil
+    }
+
     private static func intValue(_ value: Any?) -> Int? {
         if let int = value as? Int { return int }
         if let string = value as? String { return Int(string) }
@@ -701,21 +717,11 @@ final class CameraController: NSObject, ObservableObject {
             }
         }
 
-        // 新帧开始时，旧帧若丢包无法补齐，把已收到的连续部分拼成残帧显示（补 JPEG 结束标记）
+        // 新帧开始时，旧帧若丢包无法补齐直接丢弃：只显示完整帧，
+        // 显示残帧（partial）会造成取景闪烁/撕裂。大概画面即可，不补残帧。
         if frameBuffers[frameID] == nil {
             for oldID in frameBuffers.keys.sorted() where oldID < frameID {
-                if let old = frameBuffers.removeValue(forKey: oldID) {
-                    var partial = Data()
-                    var index = 0
-                    while let packet = old.packets[index] {
-                        partial.append(packet)
-                        index += 1
-                    }
-                    if partial.count > 2048 + 4096 {
-                        partial.append(contentsOf: [0xFF, 0xD9])
-                        handleFrame(partial)
-                    }
-                }
+                frameBuffers.removeValue(forKey: oldID)
             }
         }
 
@@ -733,10 +739,12 @@ final class CameraController: NSObject, ObservableObject {
         if buffer.packets.count >= packetCount {
             frameBuffers.removeValue(forKey: frameID)
             var frame = Data()
-            for index in buffer.packets.keys.sorted() {
+            var complete = true
+            for index in 0..<packetCount {
                 if let packet = buffer.packets[index] { frame.append(packet) }
+                else { complete = false; break }
             }
-            handleFrame(frame)
+            if complete { handleFrame(frame) } // 不完整帧丢弃，不显示
         }
     }
 
@@ -746,19 +754,32 @@ final class CameraController: NSObject, ObservableObject {
         let statusData = frame.subdata(in: 0..<2048).prefix { $0 != 0 }
         var battery: Int?
         var surplus: Int?
+        var parsedFocus: CGPoint?
         if let obj = try? JSONSerialization.jsonObject(with: Data(statusData)) as? [String: Any] {
             battery = Self.intValue(obj["BatteryLevel"])
             surplus = Self.intValue(obj["SurplusPhotoCnts"])
+            // 已知状态键只有 FocusMode/FocusSupport，无对焦坐标；防御性兼容
+            // 固件可能带的坐标字段，有才算精确位置，没有则界面画中心点。
+            let fx = Self.doubleValue(obj["FocusPosx"] ?? obj["FocusPosX"] ?? obj["FocusX"] ?? obj["AFPosx"])
+            let fy = Self.doubleValue(obj["FocusPosy"] ?? obj["FocusPosY"] ?? obj["FocusY"] ?? obj["AFPosy"])
+            if let fx = fx, let fy = fy {
+                // <=1 视为归一化；>1 按 RCDoFocus 的 720x480 网格（超界再按 800x600）
+                let nx = fx <= 1 ? fx : fx / (fx > 720 ? 800 : 720)
+                let ny = fy <= 1 ? fy : fy / (fy > 480 ? 600 : 480)
+                parsedFocus = CGPoint(x: min(max(nx, 0), 1), y: min(max(ny, 0), 1))
+            }
         }
+        // 约 10fps：大概画面即可，降帧率减少闪烁与解码负担
+        let now = Date()
+        guard now.timeIntervalSince(lastFramePublish) > 0.1 else { return }
         let jpeg = frame.subdata(in: 2048..<frame.count)
         guard let image = UIImage(data: jpeg) else { return }
-
-        let now = Date()
-        guard now.timeIntervalSince(lastFramePublish) > 0.05 else { return }
         lastFramePublish = now
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.isRemoteOn else { return }
             self.frameImage = image
+            self.focusPoint = parsedFocus
+            self.focusPointIsExact = parsedFocus != nil
             self.externalImageView?.image = image
             if let battery = battery { self.batteryLevel = battery }
             if let surplus = surplus { self.surplusPhotos = surplus }
@@ -1115,7 +1136,7 @@ final class CameraController: NSObject, ObservableObject {
         UserDefaults.standard.set(Array(seenPhotoKeys), forKey: Keys.seenFiles)
     }
 
-    /// 开关自动接收：开 = BLE 待机武装并立即触发一次传输会话；
+    /// 手动开关接收：开 = 用户点「接收图片」触发一次传输会话；
     /// 关 = 若 WiFi 开着且不在取景/照片页，关热点回待机解锁相机。
     func setReceiveMode(_ on: Bool) {
         if on {
@@ -1129,7 +1150,7 @@ final class CameraController: NSObject, ObservableObject {
             receiveModeOn = false
             receiveTimer?.invalidate()
             receiveTimer = nil
-            receiveStatusText = receivedCount > 0 ? "自动接收已关，本次共收到 \(receivedCount) 个" : "自动接收已关"
+            receiveStatusText = receivedCount > 0 ? "接收已关，本次共收到 \(receivedCount) 个" : "接收已关"
             if !isRemoteOn, !photosOpen { closeWiFiToStandby() }
             resumeRemoteIfNeeded()
         }
@@ -1262,7 +1283,7 @@ final class CameraController: NSObject, ObservableObject {
                 if ok {
                     self.markSeen(group)
                     self.receivedCount += 1
-                    self.receiveStatusText = "已收到 \(name)，共 \(self.receivedCount) 个，继续自动接收中…"
+                    self.receiveStatusText = "已收到 \(name)，共 \(self.receivedCount) 个，继续接收中…"
                 } else {
                     for photo in group { self.receiveRetryCounts[photo.id, default: 0] += 1 }
                     self.receiveStatusText = "接收 \(name) 失败：\(message)（已收到 \(self.receivedCount) 个）"
@@ -1295,6 +1316,8 @@ final class CameraController: NSObject, ObservableObject {
         pendingAfterWiFi = nil
         idlePolls = 0
         frameImage = nil
+        focusPoint = nil
+        focusPointIsExact = false
         externalImageView?.image = nil
         receiveTimer?.invalidate()
         receiveTimer = nil
@@ -1451,8 +1474,8 @@ extension CameraController: CBPeripheralDelegate {
 
         case "41106daf":
             // 相机事件 "ac,<n>"。协议文档：3/7/8/9 结束遥控会话。
-            // 待机时收到事件推断为相机选图发送/状态变化，触发临时开 WiFi 接收
-            // （防抖 10 秒；事件码含义未真机验证，状态文案带码便于定位）。
+            // 默认手动接收：af 事件不自动触发传输；仅用户已点「接收图片」
+            // （receiveModeOn=true）且 WiFi 未开时才续传（防抖 10 秒）。
             if value.hasPrefix("ac,") {
                 let code = value.dropFirst(3).trimmingCharacters(in: .whitespacesAndNewlines)
                 if isRemoteOn, ["3", "7", "8", "9"].contains(code) {

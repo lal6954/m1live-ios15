@@ -14,6 +14,27 @@ struct ContentView: View {
                         Image(uiImage: image)
                             .resizable()
                             .scaledToFit()
+                        // 绿点标相机当前对焦位置：状态块无坐标字段时画中心点
+                        // 并注明中心对焦，不假装精确（见 CameraController.focusPoint）
+                        GeometryReader { geo in
+                            let point = camera.focusPoint ?? CGPoint(x: 0.5, y: 0.5)
+                            ZStack {
+                                Circle()
+                                    .stroke(Color.green, lineWidth: 2)
+                                    .frame(width: 28, height: 28)
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 6, height: 6)
+                            }
+                            .position(x: geo.size.width * point.x,
+                                      y: geo.size.height * point.y)
+                            if !camera.focusPointIsExact {
+                                Text("中心对焦（相机未提供对焦坐标）")
+                                    .font(.caption2)
+                                    .foregroundColor(.green)
+                                    .position(x: geo.size.width / 2, y: geo.size.height - 12)
+                            }
+                        }
                     } else {
                         VStack(spacing: 8) {
                             Image(systemName: camera.receiveModeOn ? "square.and.arrow.down" : "camera")
@@ -21,7 +42,7 @@ struct ContentView: View {
                                 .foregroundColor(.gray)
                             Text(camera.isRemoteOn ? (camera.isRemotePaused ? "取景已暂停" : "等待取景画面…")
                                  : camera.isWiFiOn ? "传输中：接收照片/动图进相册，传完自动解锁相机"
-                                 : camera.isLive ? "待机中：相机可正常操作，选照片/动图发送自动接收"
+                                 : camera.isLive ? "待机中：相机可正常操作，点「接收图片」才接收"
                                  : "暂无画面")
                                 .foregroundColor(.gray)
                         }
@@ -82,7 +103,7 @@ struct ContentView: View {
 
                     if camera.isRemoteOn {
                         Button(action: { camera.exitLiveView() }) {
-                            Label("退出取景（回到接收模式，相机恢复操作）", systemImage: "xmark.circle")
+                            Label("退出取景（回到待机，相机恢复操作）", systemImage: "xmark.circle")
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)
                         }
@@ -98,16 +119,16 @@ struct ContentView: View {
                         .buttonStyle(.bordered)
 
                         Button(action: {
-                            if camera.isWiFiOn { camera.setReceiveMode(false) }
+                            if camera.receiveModeOn { camera.setReceiveMode(false) }
                             else { camera.triggerReceive() }
                         }) {
-                            Label(camera.isWiFiOn ? "停止接收" : "接收图片",
-                                  systemImage: camera.isWiFiOn ? "stop.circle" : "square.and.arrow.down")
+                            Label(camera.receiveModeOn ? "停止接收" : "接收图片",
+                                  systemImage: camera.receiveModeOn ? "stop.circle" : "square.and.arrow.down")
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)
                         }
                         .buttonStyle(.bordered)
-                        .tint(camera.isWiFiOn ? .green : .accentColor)
+                        .tint(camera.receiveModeOn ? .green : .accentColor)
                     }
 
                     if camera.receiveModeOn || camera.receivedCount > 0 {
