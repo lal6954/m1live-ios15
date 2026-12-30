@@ -26,6 +26,8 @@
 	<string>M1Live 需要蓝牙连接 YI M1 相机进行配对并开启相机 WiFi</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>M1Live 需要访问本地网络连接相机（192.168.0.10）获取实时取景和发送拍摄命令</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>M1Live 需要把从 YI M1 相机下载的照片保存到你的相册</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>M1Live 需要定位权限读取当前 WiFi 信息，以确认已连接相机 WiFi</string>
 	<key>NSAppTransportSecurity</key>

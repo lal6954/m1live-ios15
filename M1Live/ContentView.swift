@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject private var camera: CameraController
+    @State private var showingPhotos = false
 
     var body: some View {
         NavigationView {
@@ -15,10 +16,11 @@ struct ContentView: View {
                             .scaledToFit()
                     } else {
                         VStack(spacing: 8) {
-                            Image(systemName: "camera")
+                            Image(systemName: camera.receiveModeOn ? "square.and.arrow.down" : "camera")
                                 .font(.largeTitle)
                                 .foregroundColor(.gray)
-                            Text("暂无画面")
+                            Text(camera.receiveModeOn ? "接收图片中，取景已暂停"
+                                 : camera.isRemotePaused ? "取景已暂停" : "暂无画面")
                                 .foregroundColor(.gray)
                         }
                     }
@@ -55,6 +57,7 @@ struct ContentView: View {
                                 .padding(.vertical, 12)
                         }
                         .buttonStyle(.bordered)
+                        .disabled(camera.isRemotePaused)
 
                         Button(action: { camera.shoot() }) {
                             Label("快门", systemImage: "camera.circle.fill")
@@ -62,6 +65,37 @@ struct ContentView: View {
                                 .padding(.vertical, 12)
                         }
                         .buttonStyle(.borderedProminent)
+                        .disabled(camera.isRemotePaused)
+                    }
+
+                    HStack(spacing: 20) {
+                        Button(action: { showingPhotos = true }) {
+                            Label("相机照片", systemImage: "photo.on.rectangle.angled")
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button(action: { camera.setReceiveMode(!camera.receiveModeOn) }) {
+                            Label(camera.receiveModeOn ? "停止接收" : "接收图片",
+                                  systemImage: camera.receiveModeOn ? "stop.circle" : "square.and.arrow.down")
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(camera.receiveModeOn ? .green : .accentColor)
+                    }
+
+                    if camera.receiveModeOn || camera.receivedCount > 0 {
+                        VStack(spacing: 6) {
+                            if camera.downloadingPhotoID != nil, camera.downloadProgress > 0 {
+                                ProgressView(value: camera.downloadProgress)
+                            }
+                            Text(camera.receiveStatusText)
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
                     }
 
                     Button(role: .destructive, action: { camera.disconnect() }) {
@@ -93,6 +127,97 @@ struct ContentView: View {
             .padding()
             .navigationTitle("M1Live")
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showingPhotos) {
+                PhotoListView()
+                    .environmentObject(camera)
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+}
+
+/// 相机照片网格：缩略图串行加载，点一张下载原图到相册。打开期间取景暂停。
+struct PhotoListView: View {
+    @EnvironmentObject private var camera: CameraController
+    @Environment(\.presentationMode) private var presentationMode
+
+    private let columns = [GridItem(.adaptive(minimum: 96), spacing: 8)]
+
+    var body: some View {
+        NavigationView {
+            VStack(spacing: 8) {
+                if camera.downloadingPhotoID != nil {
+                    if camera.downloadProgress > 0 {
+                        ProgressView(value: camera.downloadProgress)
+                            .padding(.horizontal)
+                    } else {
+                        ProgressView()
+                    }
+                }
+                Text(camera.photoStatusText)
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+
+                ScrollView {
+                    LazyVGrid(columns: columns, spacing: 8) {
+                        ForEach(camera.photos) { photo in
+                            Button(action: { camera.downloadPhoto(photo) }) {
+                                VStack(spacing: 4) {
+                                    ZStack {
+                                        Color.gray.opacity(0.2)
+                                        if let thumb = camera.thumbnails[photo.id] {
+                                            Image(uiImage: thumb)
+                                                .resizable()
+                                                .scaledToFill()
+                                        } else {
+                                            Image(systemName: photo.isVideo ? "video" : "photo")
+                                                .foregroundColor(.gray)
+                                        }
+                                        if camera.downloadingPhotoID == photo.id {
+                                            ProgressView()
+                                        }
+                                    }
+                                    .aspectRatio(4.0 / 3.0, contentMode: .fit)
+                                    .clipped()
+                                    .cornerRadius(6)
+
+                                    Text(photo.fileName)
+                                        .font(.caption2)
+                                        .lineLimit(1)
+                                        .foregroundColor(.primary)
+                                    if !photo.date.isEmpty {
+                                        Text(photo.date)
+                                            .font(.caption2)
+                                            .lineLimit(1)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                            }
+                            .disabled(camera.downloadingPhotoID != nil)
+                        }
+                    }
+                    .padding(.horizontal)
+
+                    if camera.canLoadMorePhotos {
+                        Button(action: { camera.loadMorePhotos() }) {
+                            Text(camera.isLoadingPhotos ? "加载中…" : "加载更多")
+                                .padding(.vertical, 8)
+                        }
+                        .disabled(camera.isLoadingPhotos)
+                    }
+                }
+            }
+            .navigationTitle("相机照片")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { presentationMode.wrappedValue.dismiss() }
+                }
+            }
+            .onAppear { camera.openPhotos() }
+            .onDisappear { camera.closePhotos() }
         }
         .navigationViewStyle(.stack)
     }

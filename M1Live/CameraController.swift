@@ -2,7 +2,22 @@ import Foundation
 import CoreBluetooth
 import Network
 import NetworkExtension
+import Photos
 import UIKit
+
+/// 相机上的一张照片（GetFileList 的一条）。
+struct CameraPhoto: Identifiable {
+    let path: String
+    let date: String
+    let filetype: String
+    let protectStatus: String
+    var id: String { path + "|" + date }
+    var fileName: String { (path as NSString).lastPathComponent }
+    var isVideo: Bool {
+        let ext = (path as NSString).pathExtension.lowercased()
+        return ["mp4", "mov", "avi"].contains(ext) || filetype.lowercased().contains("video")
+    }
+}
 
 /// YI M1 遥控核心：BLE 配对/解锁 -> 开相机 WiFi -> 加入 WiFi -> HTTP 命令 + UDP 取景。
 /// 协议来源见仓库 README 引用的开源协议文档（bullbin / m1-revive）。
@@ -18,6 +33,22 @@ final class CameraController: NSObject, ObservableObject {
     @Published var surplusPhotos: Int?
     @Published var hasSavedPairing: Bool = UserDefaults.standard.string(forKey: Keys.token) != nil
     @Published var isExternalDisplayConnected: Bool = false
+
+    // 照片列表 / 传图片
+    @Published var photos: [CameraPhoto] = []
+    @Published var thumbnails: [String: UIImage] = [:] // key 为 CameraPhoto.id
+    @Published var isLoadingPhotos: Bool = false
+    @Published var canLoadMorePhotos: Bool = false
+    @Published var photoStatusText: String = ""
+    @Published var downloadingPhotoID: String?
+    @Published var downloadProgress: Double = 0 // 0...1，相机不给总大小时为 0
+
+    // 接收模式：轮询新照片并自动下载到相册
+    @Published var receiveModeOn: Bool = false
+    @Published var receivedCount: Int = 0
+    @Published var receiveStatusText: String = ""
+    /// 取景已暂停（看照片或接收模式时），界面据此提示。
+    @Published var isRemotePaused: Bool = false
 
     var batteryText: String {
         if let level = batteryLevel { return "电量 \(level)%" }
@@ -57,6 +88,16 @@ final class CameraController: NSObject, ObservableObject {
     private var cameraSSID: String?
     private var cameraPassword: String?
     private var commandInFlight = false
+    /// 相机 HTTP 一次只能处理一个请求，所有请求都走这条串行队列。
+    private let httpQueue = DispatchQueue(label: "local.m1film.live.http")
+    private var photosOpen = false
+    private var photoPageLoaded = 0 // 已加载到的 range_end
+    private var thumbnailGeneration = 0 // 关闭照片页时递增，作废排队中的缩略图
+    private var receiveTimer: Timer?
+    private var receiveBaselineDone = false
+    private var seenPhotoKeys: Set<String> = []
+    private var receiveRetryCounts: [String: Int] = [:]
+    private var pollInFlight = false
     private var udpListener: NWListener?
     private var udpConnections: [NWConnection] = []
     private let udpQueue = DispatchQueue(label: "local.m1film.live.udp")
@@ -67,6 +108,8 @@ final class CameraController: NSObject, ObservableObject {
     }
     private var frameBuffers: [UInt32: FrameBuffer] = [:] // 仅在 udpQueue 上访问
     private var lastFramePublish = Date.distantPast
+    private var udpPacketCount = 0 // 仅在 udpQueue 上访问
+    private var lastPacketStatusUpdate = Date.distantPast
 
     // MARK: - AirPlay / 外接屏状态
 
@@ -140,7 +183,11 @@ final class CameraController: NSObject, ObservableObject {
     func disconnect() {
         userInitiatedDisconnect = true
         scanTimeout?.cancel()
-        if isLive {
+        receiveTimer?.invalidate()
+        receiveTimer = nil
+        receiveModeOn = false
+        thumbnailGeneration += 1
+        if isLive, !isRemotePaused {
             sendCommand("RCStopRemoteCtl", params: [:]) { _ in }
         }
         stopUDP()
@@ -162,7 +209,7 @@ final class CameraController: NSObject, ObservableObject {
     }
 
     func shoot() {
-        guard isLive, !commandInFlight else { return }
+        guard isLive, !isRemotePaused, !commandInFlight else { return }
         statusText = "拍摄中…"
         sendCommand("RCDoShooting", params: [:]) { [weak self] success in
             self?.statusText = success ? "已拍摄" : "拍摄命令失败，请重试"
@@ -170,7 +217,7 @@ final class CameraController: NSObject, ObservableObject {
     }
 
     func focus() {
-        guard isLive, !commandInFlight else { return }
+        guard isLive, !isRemotePaused, !commandInFlight else { return }
         statusText = "对焦中…"
         sendCommand("RCDoFocus", params: ["Mode": "Auto"]) { [weak self] success in
             self?.statusText = success ? "对焦完成" : "对焦失败（手动对焦模式下相机会拒绝）"
@@ -318,7 +365,19 @@ final class CameraController: NSObject, ObservableObject {
             if success {
                 self.isBusy = false
                 self.isLive = true
-                self.statusText = "已连接"
+                self.statusText = "已连接，等待取景画面…"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                    guard let self = self, self.isLive, self.frameImage == nil else { return }
+                    self.udpQueue.async {
+                        let count = self.udpPacketCount
+                        DispatchQueue.main.async {
+                            guard self.isLive, self.frameImage == nil else { return }
+                            self.statusText = count == 0
+                                ? "已连接，但没收到取景数据。确认手机连的是相机 WiFi，关掉 VPN/代理后断开重连"
+                                : "已连接，收到 \(count) 个取景包但组帧失败，断开重连试试"
+                        }
+                    }
+                }
             } else {
                 self.stopUDP()
                 self.fail("启动遥控失败，请断开后重试")
@@ -328,44 +387,79 @@ final class CameraController: NSObject, ObservableObject {
 
     // MARK: - HTTP 命令
 
-    /// GET http://192.168.0.10/?data=<json>，回复 JSON 里 code==200 为成功。
-    private func sendCommand(_ cmd: String, params: [String: String], completion: @escaping (Bool) -> Void) {
-        var json = "{\"cmd\":\"\(cmd)\""
-        for (key, value) in params {
-            json += ",\"\(key)\":\"\(value)\""
+    /// 原厂 URL 编码：只编码 % 空格 " ' < > # +，其余字符原样保留。
+    private static func encodeCommandJSON(_ json: String) -> String {
+        var result = ""
+        for ch in json {
+            switch ch {
+            case "%": result += "%25"
+            case " ": result += "%20"
+            case "\"": result += "%22"
+            case "'": result += "%27"
+            case "<": result += "%3C"
+            case ">": result += "%3E"
+            case "#": result += "%23"
+            case "+": result += "%2B"
+            default: result.append(ch)
+            }
+        }
+        return result
+    }
+
+    private static func jsonEscaped(_ value: String) -> String {
+        return value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
+    /// 所有相机 HTTP 请求的唯一入口：串行队列逐个发，completion 在主线程回调。
+    /// GET http://192.168.0.10/?data=<json>，json 形如 {"command":"...","参数":"值"}。
+    private func performHTTP(_ cmd: String, params: [String: String], timeout: TimeInterval = 10,
+                             progress: ((Double) -> Void)? = nil,
+                             completion: @escaping (Data?) -> Void) {
+        var json = "{\"command\":\"\(Self.jsonEscaped(cmd))\""
+        for key in params.keys.sorted() {
+            json += ",\"\(Self.jsonEscaped(key))\":\"\(Self.jsonEscaped(params[key] ?? ""))\""
         }
         json += "}"
-        var allowed = CharacterSet.alphanumerics
-        allowed.insert(charactersIn: "-._~:,")
-        guard let encoded = json.addingPercentEncoding(withAllowedCharacters: allowed),
-              let url = URL(string: "http://\(Self.cameraHost)/?data=\(encoded)") else {
-            DispatchQueue.main.async { completion(false) }
+        guard let url = URL(string: "http://\(Self.cameraHost)/?data=\(Self.encodeCommandJSON(json))") else {
+            DispatchQueue.main.async { completion(nil) }
             return
         }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 5
         commandInFlight = true
-        let config = URLSessionConfiguration.ephemeral
-        config.waitsForConnectivity = false
-        let session = URLSession(configuration: config)
-        session.dataTask(with: request) { [weak self] data, _, error in
+        httpQueue.async { [weak self] in
+            var request = URLRequest(url: url)
+            request.timeoutInterval = timeout
+            let config = URLSessionConfiguration.ephemeral
+            config.waitsForConnectivity = false
+            config.timeoutIntervalForRequest = timeout
+            config.timeoutIntervalForResource = timeout
+            let semaphore = DispatchSemaphore(value: 0)
+            let delegate = HTTPDataDelegate(progress: progress) { semaphore.signal() }
+            let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+            session.dataTask(with: request).resume()
+            _ = semaphore.wait(timeout: .now() + timeout + 5)
             session.finishTasksAndInvalidate()
-            var success = false
-            var battery: Int?
-            var surplus: Int?
-            if error == nil, let data = data,
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                success = (obj["code"] as? Int) == 200
-                battery = Self.intValue(obj["batteryLevel"])
-                surplus = Self.intValue(obj["SurplusPhotoCnts"])
-            }
+            let resultData = delegate.resultData
             DispatchQueue.main.async {
                 self?.commandInFlight = false
-                if let battery = battery { self?.batteryLevel = battery }
-                if let surplus = surplus { self?.surplusPhotos = surplus }
-                completion(success)
+                completion(resultData)
             }
-        }.resume()
+        }
+    }
+
+    /// 发命令并按回复 JSON 的 code==200 判断成功（主线程回调）。
+    private func sendCommand(_ cmd: String, params: [String: String], completion: @escaping (Bool) -> Void) {
+        performHTTP(cmd, params: params, timeout: 5) { [weak self] data in
+            var success = false
+            if let data = data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                success = Self.intValue(obj["code"]) == 200
+                if let battery = Self.intValue(obj["batteryLevel"]) { self?.batteryLevel = battery }
+                if let surplus = Self.intValue(obj["SurplusPhotoCnts"]) { self?.surplusPhotos = surplus }
+            }
+            completion(success)
+        }
     }
 
     private static func intValue(_ value: Any?) -> Int? {
@@ -380,7 +474,11 @@ final class CameraController: NSObject, ObservableObject {
     private func startUDP() {
         stopUDP()
         do {
-            let listener = try NWListener(using: .udp, on: NWEndpoint.Port(rawValue: Self.liveViewPort)!)
+            let params = NWParameters.udp
+            params.requiredInterfaceType = .wifi
+            params.allowLocalEndpointReuse = true
+            params.includePeerToPeer = true
+            let listener = try NWListener(using: params, on: NWEndpoint.Port(rawValue: Self.liveViewPort)!)
             listener.newConnectionHandler = { [weak self] connection in
                 guard let self = self else { return }
                 self.udpConnections.append(connection)
@@ -432,7 +530,35 @@ final class CameraController: NSObject, ObservableObject {
         let frameID = be32(0)
         let packetCount = Int(be32(4))
         let packetIndex = Int(be32(8))
-        guard packetCount > 0, packetCount < 512 else { return }
+        guard packetCount > 0, packetCount < 512, packetIndex >= 0, packetIndex < packetCount else { return }
+
+        udpPacketCount += 1
+        if frameImage == nil, Date().timeIntervalSince(lastPacketStatusUpdate) > 1 {
+            lastPacketStatusUpdate = Date()
+            let count = udpPacketCount
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.isLive, self.frameImage == nil else { return }
+                self.statusText = "已连接，收到取景数据包 \(count) 个，组帧中…"
+            }
+        }
+
+        // 新帧开始时，旧帧若丢包无法补齐，把已收到的连续部分拼成残帧显示（补 JPEG 结束标记）
+        if frameBuffers[frameID] == nil {
+            for oldID in frameBuffers.keys.sorted() where oldID < frameID {
+                if let old = frameBuffers.removeValue(forKey: oldID) {
+                    var partial = Data()
+                    var index = 0
+                    while let packet = old.packets[index] {
+                        partial.append(packet)
+                        index += 1
+                    }
+                    if partial.count > 2048 + 4096 {
+                        partial.append(contentsOf: [0xFF, 0xD9])
+                        handleFrame(partial)
+                    }
+                }
+            }
+        }
 
         var buffer = frameBuffers[frameID] ?? FrameBuffer(packetCount: packetCount)
         buffer.packetCount = packetCount
@@ -480,6 +606,259 @@ final class CameraController: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - 照片列表 / 传图片 / 接收模式
+    //
+    // 相机 HTTP 单请求串行，且遥控取景时传图不可靠：打开照片页或开启接收模式时
+    // 先 RCStopRemoteCtl 暂停取景，关闭后自动 RCStartRemoteCtl 恢复。
+
+    private static let photoPageSize = 60
+    private static let receiveScanLimit = 500
+
+    private func pauseRemote(completion: @escaping () -> Void) {
+        guard isLive, !isRemotePaused else { completion(); return }
+        isRemotePaused = true
+        stopUDP()
+        frameImage = nil
+        externalImageView?.image = nil
+        sendCommand("RCStopRemoteCtl", params: [:]) { _ in completion() }
+    }
+
+    private func resumeRemoteIfNeeded() {
+        guard isLive, isRemotePaused, !photosOpen, !receiveModeOn else { return }
+        isRemotePaused = false
+        statusText = "正在恢复实时取景…"
+        startUDP()
+        sendCommand("RCStartRemoteCtl", params: [:]) { [weak self] success in
+            self?.statusText = success ? "已连接" : "恢复取景失败，断开重连试试"
+        }
+    }
+
+    /// 打开照片页：暂停取景后加载第一页。
+    func openPhotos() {
+        guard isLive else { return }
+        photosOpen = true
+        thumbnailGeneration += 1
+        pauseRemote { [weak self] in self?.loadPhotoPage(reset: true) }
+    }
+
+    /// 关闭照片页：作废排队中的缩略图，恢复取景（接收模式开着则不恢复）。
+    func closePhotos() {
+        photosOpen = false
+        thumbnailGeneration += 1
+        resumeRemoteIfNeeded()
+    }
+
+    func loadMorePhotos() {
+        guard isLive, !isLoadingPhotos, canLoadMorePhotos else { return }
+        loadPhotoPage(reset: false)
+    }
+
+    private func loadPhotoPage(reset: Bool) {
+        let start = reset ? 1 : photoPageLoaded + 1
+        let end = start + Self.photoPageSize - 1
+        isLoadingPhotos = true
+        photoStatusText = reset ? "正在读取相机照片…" : "正在加载更多…"
+        fetchFileList(start: start, end: end) { [weak self] list in
+            guard let self = self else { return }
+            self.isLoadingPhotos = false
+            guard let list = list else {
+                self.photoStatusText = "读取照片列表失败，确认手机连的是相机 WiFi 后重试"
+                return
+            }
+            if reset {
+                self.photos = list
+                self.thumbnails.removeAll()
+            } else {
+                let known = Set(self.photos.map { $0.id })
+                self.photos += list.filter { !known.contains($0.id) }
+            }
+            self.photoPageLoaded = end
+            self.canLoadMorePhotos = list.count >= Self.photoPageSize
+            self.photoStatusText = self.photos.isEmpty
+                ? "相机里没有照片"
+                : "共 \(self.photos.count) 张，点一张下载原图到相册（下载时取景暂停）"
+            self.loadThumbnails(for: list, generation: self.thumbnailGeneration)
+        }
+    }
+
+    /// GetFileList，range 为 1-based inclusive。失败回调 nil。
+    private func fetchFileList(start: Int, end: Int, completion: @escaping ([CameraPhoto]?) -> Void) {
+        performHTTP("GetFileList",
+                    params: ["range_start": "\(start)", "range_end": "\(end)", "filetype": "all"],
+                    timeout: 15) { data in
+            guard let data = data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  Self.intValue(obj["code"]) == 200 else {
+                completion(nil)
+                return
+            }
+            let items = obj["data"] as? [[String: Any]] ?? []
+            let list = items.compactMap { item -> CameraPhoto? in
+                guard let path = Self.stringValue(item["path"]), !path.isEmpty else { return nil }
+                return CameraPhoto(path: path,
+                                   date: Self.stringValue(item["date"]) ?? "",
+                                   filetype: Self.stringValue(item["filetype"]) ?? "",
+                                   protectStatus: Self.stringValue(item["protectStatus"]) ?? "")
+            }
+            completion(list)
+        }
+    }
+
+    /// 缩略图逐个串行加载（相机单请求），generation 变了就停。
+    private func loadThumbnails(for list: [CameraPhoto], generation: Int) {
+        var queue = list.filter { thumbnails[$0.id] == nil }
+        func next() {
+            guard generation == self.thumbnailGeneration, self.photosOpen, !queue.isEmpty else { return }
+            let photo = queue.removeFirst()
+            self.performHTTP("GetFile",
+                             params: ["path": photo.path, "date": photo.date, "resulotion": "Thumbnail"],
+                             timeout: 10) { [weak self] data in
+                guard let self = self else { return }
+                if let data = data, let image = UIImage(data: data) {
+                    self.thumbnails[photo.id] = image
+                }
+                next()
+            }
+        }
+        next()
+    }
+
+    /// 手动下载一张原图并保存到相册。
+    func downloadPhoto(_ photo: CameraPhoto) {
+        guard isLive, downloadingPhotoID == nil else { return }
+        downloadingPhotoID = photo.id
+        downloadProgress = 0
+        photoStatusText = "正在下载 \(photo.fileName)…"
+        downloadOriginal(photo) { [weak self] ok, message in
+            guard let self = self else { return }
+            self.downloadingPhotoID = nil
+            self.downloadProgress = 0
+            self.photoStatusText = ok ? "已保存到相册：\(photo.fileName)" : message
+        }
+    }
+
+    /// 下载 Original 并存入相册。completion(ok, 失败原因)。
+    private func downloadOriginal(_ photo: CameraPhoto, completion: @escaping (Bool, String) -> Void) {
+        performHTTP("GetFile",
+                    params: ["path": photo.path, "date": photo.date, "resulotion": "Original"],
+                    timeout: 180,
+                    progress: { [weak self] fraction in
+                        DispatchQueue.main.async { self?.downloadProgress = fraction }
+                    }) { [weak self] data in
+            guard let self = self else { return }
+            guard let data = data, !data.isEmpty,
+                  photo.isVideo || UIImage(data: data) != nil else {
+                completion(false, "下载失败：相机没返回图片数据")
+                return
+            }
+            self.saveToPhotoLibrary(data: data, isVideo: photo.isVideo) { ok, message in
+                completion(ok, message)
+            }
+        }
+    }
+
+    private func saveToPhotoLibrary(data: Data, isVideo: Bool, completion: @escaping (Bool, String) -> Void) {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else {
+                DispatchQueue.main.async { completion(false, "相册权限被拒绝，请到系统设置里允许 M1Live 添加照片") }
+                return
+            }
+            PHPhotoLibrary.shared().performChanges({
+                let request = PHAssetCreationRequest.forAsset()
+                request.addResource(with: isVideo ? .video : .photo, data: data, options: nil)
+            }) { success, error in
+                DispatchQueue.main.async {
+                    completion(success, success ? "" : "保存到相册失败：\(error?.localizedDescription ?? "未知错误")")
+                }
+            }
+        }
+    }
+
+    // MARK: 接收模式
+
+    /// 开关接收模式：开启后暂停取景、定时轮询，相机新拍的照片自动进相册。
+    func setReceiveMode(_ on: Bool) {
+        guard on != receiveModeOn else { return }
+        if on {
+            guard isLive else { return }
+            receiveModeOn = true
+            receiveBaselineDone = false
+            seenPhotoKeys.removeAll()
+            receiveRetryCounts.removeAll()
+            receiveStatusText = "接收模式开启中，正在登记相机现有照片…"
+            pauseRemote { [weak self] in
+                guard let self = self, self.receiveModeOn else { return }
+                self.pollForNewPhotos()
+                self.receiveTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
+                    self?.pollForNewPhotos()
+                }
+            }
+        } else {
+            receiveModeOn = false
+            receiveTimer?.invalidate()
+            receiveTimer = nil
+            receiveStatusText = receivedCount > 0 ? "接收已关闭，本次共收到 \(receivedCount) 张" : "接收已关闭"
+            resumeRemoteIfNeeded()
+        }
+    }
+
+    private func pollForNewPhotos() {
+        guard receiveModeOn, isLive, !pollInFlight, downloadingPhotoID == nil else { return }
+        pollInFlight = true
+        fetchFileList(start: 1, end: Self.receiveScanLimit) { [weak self] list in
+            guard let self = self else { return }
+            self.pollInFlight = false
+            guard self.receiveModeOn else { return }
+            guard let list = list else {
+                self.receiveStatusText = "接收中：读取相机照片失败，稍后自动重试（已收到 \(self.receivedCount) 张）"
+                return
+            }
+            if !self.receiveBaselineDone {
+                // 首次开启只登记现有照片，不下载，避免把整卡全下下来
+                self.seenPhotoKeys = Set(list.map { $0.id })
+                self.receiveBaselineDone = true
+                self.receiveStatusText = "接收中：在相机上拍照/点发送，新照片会自动进相册（已收到 \(self.receivedCount) 张）"
+                return
+            }
+            let fresh = list.filter {
+                !self.seenPhotoKeys.contains($0.id) && (self.receiveRetryCounts[$0.id] ?? 0) < 3
+            }
+            if fresh.isEmpty {
+                self.receiveStatusText = "接收中：在相机上拍照/点发送，新照片会自动进相册（已收到 \(self.receivedCount) 张）"
+                return
+            }
+            self.receiveNewPhotos(fresh)
+        }
+    }
+
+    /// 逐张串行下载新照片到相册。
+    private func receiveNewPhotos(_ queue: [CameraPhoto]) {
+        guard receiveModeOn, let photo = queue.first else { return }
+        downloadingPhotoID = photo.id
+        downloadProgress = 0
+        receiveStatusText = "正在接收 \(photo.fileName)…（已收到 \(receivedCount) 张）"
+        downloadOriginal(photo) { [weak self] ok, message in
+            guard let self = self else { return }
+            self.downloadingPhotoID = nil
+            self.downloadProgress = 0
+            if ok {
+                self.seenPhotoKeys.insert(photo.id)
+                self.receivedCount += 1
+                self.receiveStatusText = "已收到 \(photo.fileName)，共 \(self.receivedCount) 张，继续接收中…"
+            } else {
+                self.receiveRetryCounts[photo.id, default: 0] += 1
+                self.receiveStatusText = "接收 \(photo.fileName) 失败：\(message)（已收到 \(self.receivedCount) 张）"
+            }
+            self.receiveNewPhotos(Array(queue.dropFirst()))
+        }
+    }
+
+    private static func stringValue(_ value: Any?) -> String? {
+        if let string = value as? String { return string }
+        if let number = value as? NSNumber { return number.stringValue }
+        return nil
+    }
+
     // MARK: - 清理与失败
 
     private func cleanupConnectionState() {
@@ -493,6 +872,16 @@ final class CameraController: NSObject, ObservableObject {
         isLive = false
         frameImage = nil
         externalImageView?.image = nil
+        receiveTimer?.invalidate()
+        receiveTimer = nil
+        receiveModeOn = false
+        receiveBaselineDone = false
+        pollInFlight = false
+        photosOpen = false
+        isRemotePaused = false
+        downloadingPhotoID = nil
+        downloadProgress = 0
+        isLoadingPhotos = false
     }
 
     private func fail(_ message: String) {
@@ -686,5 +1075,38 @@ extension CameraController: CBPeripheralDelegate {
                 fail("发起配对失败：\(error.localizedDescription)")
             }
         }
+    }
+}
+
+/// 累积响应数据并回调下载进度（相机给了 Content-Length 时才有比例）。
+private final class HTTPDataDelegate: NSObject, URLSessionDataDelegate {
+    private let progress: ((Double) -> Void)?
+    private let finished: () -> Void
+    private var buffer = Data()
+    private var expectedLength: Int64 = 0
+    private(set) var resultData: Data?
+
+    init(progress: ((Double) -> Void)?, finished: @escaping () -> Void) {
+        self.progress = progress
+        self.finished = finished
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        expectedLength = response.expectedContentLength
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        buffer.append(data)
+        if expectedLength > 0 {
+            progress?(Double(buffer.count) / Double(expectedLength))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        resultData = error == nil ? buffer : nil
+        finished()
     }
 }
