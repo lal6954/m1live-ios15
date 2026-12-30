@@ -19,8 +19,9 @@ struct ContentView: View {
                             Image(systemName: camera.receiveModeOn ? "square.and.arrow.down" : "camera")
                                 .font(.largeTitle)
                                 .foregroundColor(.gray)
-                            Text(camera.receiveModeOn ? "自动接收中，等待取景画面"
-                                 : camera.isRemotePaused ? "取景已暂停" : "暂无画面")
+                            Text(camera.isRemoteOn ? (camera.isRemotePaused ? "取景已暂停" : "等待取景画面…")
+                                 : camera.isLive ? "接收中：相机上选照片/动图发送，自动进相册"
+                                 : "暂无画面")
                                 .foregroundColor(.gray)
                         }
                     }
@@ -33,7 +34,8 @@ struct ContentView: View {
                     Label(camera.batteryText, systemImage: "battery.75")
                     Label(camera.surplusText, systemImage: "photo.on.rectangle")
                     if camera.isLive {
-                        Label("取景中", systemImage: "dot.radiowaves.left.and.right")
+                        Label(camera.isRemoteOn ? "取景中" : "接收中",
+                              systemImage: camera.isRemoteOn ? "dot.radiowaves.left.and.right" : "square.and.arrow.down")
                             .foregroundColor(.green)
                     }
                     if camera.isExternalDisplayConnected {
@@ -50,6 +52,7 @@ struct ContentView: View {
                     .frame(minHeight: 36)
 
                 if camera.isLive {
+                    if camera.isRemoteOn {
                     HStack(spacing: 20) {
                         Button(action: { camera.focus() }) {
                             Label("对焦", systemImage: "scope")
@@ -66,6 +69,23 @@ struct ContentView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(camera.isRemotePaused)
+                    }
+                    } else {
+                        Button(action: { camera.enterLiveView() }) {
+                            Label("开始取景（进遥控，相机屏幕会锁定）", systemImage: "video")
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+
+                    if camera.isRemoteOn {
+                        Button(action: { camera.exitLiveView() }) {
+                            Label("退出取景（回到接收模式，相机恢复操作）", systemImage: "xmark.circle")
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                        }
+                        .buttonStyle(.bordered)
                     }
 
                     HStack(spacing: 20) {

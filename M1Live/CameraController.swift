@@ -35,7 +35,8 @@ final class CameraController: NSObject, ObservableObject {
 
     @Published var statusText: String = "打开相机电源，点「连接相机」开始"
     @Published var isBusy: Bool = false
-    @Published var isLive: Bool = false
+    @Published var isLive: Bool = false // 已连接（BLE/WiFi/HTTP），不代表遥控取景中
+    @Published var isRemoteOn: Bool = false // 遥控取景中（相机屏幕锁定）；默认连接不进遥控
     @Published var frameImage: UIImage?
     @Published var batteryLevel: Int?
     @Published var surplusPhotos: Int?
@@ -197,7 +198,7 @@ final class CameraController: NSObject, ObservableObject {
         receiveTimer = nil
         receiveModeOn = false
         thumbnailGeneration += 1
-        if isLive, !isRemotePaused {
+        if isRemoteOn, !isRemotePaused {
             sendCommand("RCStopRemoteCtl", params: [:]) { _ in }
         }
         stopUDP()
@@ -219,7 +220,7 @@ final class CameraController: NSObject, ObservableObject {
     }
 
     func shoot() {
-        guard isLive, !isRemotePaused, !commandInFlight else { return }
+        guard isRemoteOn, !isRemotePaused, !commandInFlight else { return }
         statusText = "拍摄中…"
         let surplusBefore = surplusPhotos
         // 实测：相机实际拍上但回执可能超时/非 200。宽容判定：
@@ -262,7 +263,7 @@ final class CameraController: NSObject, ObservableObject {
     }
 
     func focus() {
-        guard isLive, !isRemotePaused, !commandInFlight else { return }
+        guard isRemoteOn, !isRemotePaused, !commandInFlight else { return }
         statusText = "对焦中…"
         sendCommand("RCDoFocus", params: ["Mode": "Auto"]) { [weak self] success in
             self?.statusText = success ? "对焦完成" : "对焦失败（手动对焦模式下相机会拒绝）"
@@ -346,14 +347,12 @@ final class CameraController: NSObject, ObservableObject {
         writeBLE("41106da4", "\(protocolVersion),\(key),\(crc)")
     }
 
-    /// session 写成功后：订阅事件、进遥控模式、同步时钟、读 WiFi 凭据。
+    /// session 写成功后：订阅事件、同步时钟、读 WiFi 凭据。
+    /// 注意不写 ad "3"（遥控模式），那一步移到用户点「开始取景」时，避免锁相机。
     private func afterSessionStarted() {
         if let peripheral = peripheral {
             if let af = characteristic("41106daf") { peripheral.setNotifyValue(true, for: af) }
             if let ae = characteristic("41106dae") { peripheral.setNotifyValue(true, for: ae) }
-        }
-        if characteristic("41106dad") != nil {
-            writeBLE("41106dad", "3")
         }
         if characteristic("41106dac") != nil {
             let localSeconds = Int(Date().timeIntervalSince1970) + TimeZone.current.secondsFromGMT()
@@ -391,7 +390,7 @@ final class CameraController: NSObject, ObservableObject {
         sendCommand("GetCameraStatus", params: [:]) { [weak self] success in
             guard let self = self else { return }
             if success {
-                self.startRemoteControl()
+                self.enterReceiveMode()
             } else if attemptsLeft > 0 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                     self.waitForCameraHTTP(attemptsLeft: attemptsLeft - 1)
@@ -402,34 +401,60 @@ final class CameraController: NSObject, ObservableObject {
         }
     }
 
-    private func startRemoteControl() {
+    /// 连接成功默认进接收模式：不发 RCStartRemoteCtl，相机不锁死，
+    /// 相机上可正常选照片/动图发送，手机自动接收进相册。
+    private func enterReceiveMode() {
+        isBusy = false
+        isLive = true
+        isRemoteOn = false
+        isRemotePaused = false
+        statusText = "已连接，接收中（相机可正常操作，选照片/动图发送即可）"
+        setReceiveMode(true)
+    }
+
+    /// 用户点「开始取景」才进遥控模式（此时相机屏幕锁定属正常）。
+    func enterLiveView() {
+        guard isLive, !isRemoteOn else { return }
         statusText = "正在启动实时取景…"
+        if characteristic("41106dad") != nil {
+            writeBLE("41106dad", "3")
+        }
         startUDP()
         sendCommand("RCStartRemoteCtl", params: [:]) { [weak self] success in
             guard let self = self else { return }
             if success {
-                self.isBusy = false
-                self.isLive = true
-                self.statusText = "已连接，等待取景画面…"
-                // 打开软件连上就自动接收：相机点发送/新拍的文件自动进相册
-                self.setReceiveMode(true)
+                self.isRemoteOn = true
+                self.isRemotePaused = false
+                self.statusText = "取景中（相机屏幕锁定，点「退出取景」恢复）"
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
-                    guard let self = self, self.isLive, self.frameImage == nil else { return }
+                    guard let self = self, self.isRemoteOn, self.frameImage == nil else { return }
                     self.udpQueue.async {
                         let count = self.udpPacketCount
                         DispatchQueue.main.async {
-                            guard self.isLive, self.frameImage == nil else { return }
+                            guard self.isRemoteOn, self.frameImage == nil else { return }
                             self.statusText = count == 0
-                                ? "已连接，但没收到取景数据。确认手机连的是相机 WiFi，关掉 VPN/代理后断开重连"
-                                : "已连接，收到 \(count) 个取景包但组帧失败，断开重连试试"
+                                ? "取景中，但没收到取景数据。确认手机连的是相机 WiFi，关掉 VPN/代理后重试"
+                                : "取景中，收到 \(count) 个取景包但组帧失败，退出取景重进试试"
                         }
                     }
                 }
             } else {
                 self.stopUDP()
-                self.fail("启动遥控失败，请断开后重试")
+                self.statusText = "启动取景失败，仍在接收模式（相机可正常操作）"
             }
         }
+    }
+
+    /// 退出取景：RCStopRemoteCtl 回到不锁相机的接收模式。
+    func exitLiveView() {
+        guard isRemoteOn else { return }
+        isRemoteOn = false
+        isRemotePaused = false
+        stopUDP()
+        frameImage = nil
+        externalImageView?.image = nil
+        statusText = "接收中（相机可正常操作，选照片/动图发送即可）"
+        sendCommand("RCStopRemoteCtl", params: [:]) { _ in }
     }
 
     // MARK: - HTTP 命令
@@ -587,7 +612,7 @@ final class CameraController: NSObject, ObservableObject {
             lastPacketStatusUpdate = Date()
             let count = udpPacketCount
             DispatchQueue.main.async { [weak self] in
-                guard let self = self, self.isLive, self.frameImage == nil else { return }
+                guard let self = self, self.isRemoteOn, self.frameImage == nil else { return }
                 self.statusText = "已连接，收到取景数据包 \(count) 个，组帧中…"
             }
         }
@@ -648,7 +673,7 @@ final class CameraController: NSObject, ObservableObject {
         guard now.timeIntervalSince(lastFramePublish) > 0.05 else { return }
         lastFramePublish = now
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.isLive else { return }
+            guard let self = self, self.isRemoteOn else { return }
             self.frameImage = image
             self.externalImageView?.image = image
             if let battery = battery { self.batteryLevel = battery }
@@ -658,14 +683,14 @@ final class CameraController: NSObject, ObservableObject {
 
     // MARK: - 照片列表 / 传图片 / 接收模式
     //
-    // 相机 HTTP 单请求串行，且遥控取景时传图不可靠：打开照片页或开启接收模式时
-    // 先 RCStopRemoteCtl 暂停取景，关闭后自动 RCStartRemoteCtl 恢复。
+    // 相机 HTTP 单请求串行。默认接收模式不进遥控、相机不锁；
+    // 仅当用户已进取景时，打开照片页/下载才 RCStopRemoteCtl 暂停，完后恢复。
 
     private static let photoPageSize = 60
     private static let receiveScanLimit = 500
 
     private func pauseRemote(completion: @escaping () -> Void) {
-        guard isLive, !isRemotePaused else { completion(); return }
+        guard isRemoteOn, !isRemotePaused else { completion(); return }
         isRemotePaused = true
         stopUDP()
         frameImage = nil
@@ -674,12 +699,12 @@ final class CameraController: NSObject, ObservableObject {
     }
 
     private func resumeRemoteIfNeeded(force: Bool = false) {
-        guard isLive, isRemotePaused, !photosOpen, force || !receiveModeOn else { return }
+        guard isRemoteOn, isRemotePaused, !photosOpen, force || !receiveModeOn else { return }
         isRemotePaused = false
         statusText = "正在恢复实时取景…"
         startUDP()
         sendCommand("RCStartRemoteCtl", params: [:]) { [weak self] success in
-            self?.statusText = success ? "已连接" : "恢复取景失败，断开重连试试"
+            self?.statusText = success ? "取景中（相机屏幕锁定，点「退出取景」恢复）" : "恢复取景失败，退出取景重进试试"
         }
     }
 
@@ -967,7 +992,7 @@ final class CameraController: NSObject, ObservableObject {
     // - GetMLFileList：固件的动图/已选发送列表，条目视为相机点发送的目标，
     //   只要没接收过（持久化记录）就下载，包括首次连接时已在列表里的。
     // - 已接收记录跨连接持久化，重复打开软件不会重复下载。
-    // 轮询在取景时后台进行；真正下载时才暂停取景，下完自动恢复。
+    // 轮询在接收模式后台进行；若用户正在取景，真正下载时才暂停取景，下完恢复。
 
     private func markSeen(_ list: [CameraPhoto]) {
         seenPhotoKeys.formUnion(list.map { $0.id })
@@ -1098,6 +1123,7 @@ final class CameraController: NSObject, ObservableObject {
         awaitingPairNotify = false
         isBusy = false
         isLive = false
+        isRemoteOn = false
         frameImage = nil
         externalImageView?.image = nil
         receiveTimer?.invalidate()
