@@ -20,7 +20,8 @@ struct ContentView: View {
                                 .font(.largeTitle)
                                 .foregroundColor(.gray)
                             Text(camera.isRemoteOn ? (camera.isRemotePaused ? "取景已暂停" : "等待取景画面…")
-                                 : camera.isLive ? "接收中：相机上选照片/动图发送，自动进相册"
+                                 : camera.isWiFiOn ? "传输中：接收照片/动图进相册，传完自动解锁相机"
+                                 : camera.isLive ? "待机中：相机可正常操作，选照片/动图发送自动接收"
                                  : "暂无画面")
                                 .foregroundColor(.gray)
                         }
@@ -34,7 +35,7 @@ struct ContentView: View {
                     Label(camera.batteryText, systemImage: "battery.75")
                     Label(camera.surplusText, systemImage: "photo.on.rectangle")
                     if camera.isLive {
-                        Label(camera.isRemoteOn ? "取景中" : "接收中",
+                        Label(camera.isRemoteOn ? "取景中" : camera.isWiFiOn ? "传输中" : "待机中",
                               systemImage: camera.isRemoteOn ? "dot.radiowaves.left.and.right" : "square.and.arrow.down")
                             .foregroundColor(.green)
                     }
@@ -96,14 +97,17 @@ struct ContentView: View {
                         }
                         .buttonStyle(.bordered)
 
-                        Button(action: { camera.setReceiveMode(!camera.receiveModeOn) }) {
-                            Label(camera.receiveModeOn ? "自动接收中" : "接收图片",
-                                  systemImage: camera.receiveModeOn ? "stop.circle" : "square.and.arrow.down")
+                        Button(action: {
+                            if camera.isWiFiOn { camera.setReceiveMode(false) }
+                            else { camera.triggerReceive() }
+                        }) {
+                            Label(camera.isWiFiOn ? "停止接收" : "接收图片",
+                                  systemImage: camera.isWiFiOn ? "stop.circle" : "square.and.arrow.down")
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)
                         }
                         .buttonStyle(.bordered)
-                        .tint(camera.receiveModeOn ? .green : .accentColor)
+                        .tint(camera.isWiFiOn ? .green : .accentColor)
                     }
 
                     if camera.receiveModeOn || camera.receivedCount > 0 {
@@ -207,6 +211,13 @@ struct PhotoListView: View {
                                         .font(.caption2)
                                         .lineLimit(1)
                                         .foregroundColor(.primary)
+                                    Text((photo.fromMLList ? "动图 · " : "")
+                                         + (photo.filetype.isEmpty
+                                            ? (photo.path as NSString).pathExtension.uppercased()
+                                            : photo.filetype))
+                                        .font(.caption2)
+                                        .lineLimit(1)
+                                        .foregroundColor(photo.fromMLList ? .orange : .secondary)
                                     if !photo.date.isEmpty {
                                         Text(photo.date)
                                             .font(.caption2)

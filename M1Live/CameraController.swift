@@ -21,6 +21,11 @@ struct CameraPhoto: Identifiable {
         ((path as NSString).lastPathComponent as NSString).deletingPathExtension.lowercased()
     }
     var fileName: String { (path as NSString).lastPathComponent }
+    /// 文件名末尾数字（如 PC280119 -> 280119），动图 JPG/MP4 可能相邻编号而非同名。
+    var numericSuffix: Int? {
+        let digits = stem.reversed().prefix { $0.isNumber }
+        return digits.isEmpty ? nil : Int(String(digits.reversed()))
+    }
     var isVideo: Bool {
         let ext = (path as NSString).pathExtension.lowercased()
         return ["mp4", "mov", "avi"].contains(ext) || filetype.lowercased().contains("video")
@@ -37,6 +42,7 @@ final class CameraController: NSObject, ObservableObject {
     @Published var isBusy: Bool = false
     @Published var isLive: Bool = false // 已连接（BLE/WiFi/HTTP），不代表遥控取景中
     @Published var isRemoteOn: Bool = false // 遥控取景中（相机屏幕锁定）；默认连接不进遥控
+    @Published var isWiFiOn: Bool = false // 相机 WiFi 热点已开（此时相机屏幕锁定）；待机时为 false，相机可正常操作
     @Published var frameImage: UIImage?
     @Published var batteryLevel: Int?
     @Published var surplusPhotos: Int?
@@ -109,6 +115,10 @@ final class CameraController: NSObject, ObservableObject {
     private var seenPhotoKeys: Set<String> = []
     private var receiveRetryCounts: [String: Int] = [:]
     private var pollInFlight = false
+    private var wifiOpening = false // 正在读凭据/开热点/加入 WiFi
+    private var pendingAfterWiFi: (() -> Void)? // WiFi 就绪后要做的事（接收轮询/取景/照片页）
+    private var idlePolls = 0 // WiFi 开着且无新文件连续轮询次数，够了就关 WiFi 回待机解锁
+    private var lastEventTrigger = Date.distantPast // 相机事件触发接收的防抖
     private var udpListener: NWListener?
     private var udpConnections: [NWConnection] = []
     private let udpQueue = DispatchQueue(label: "local.m1film.live.udp")
@@ -202,6 +212,9 @@ final class CameraController: NSObject, ObservableObject {
             sendCommand("RCStopRemoteCtl", params: [:]) { _ in }
         }
         stopUDP()
+        isWiFiOn = false
+        wifiOpening = false
+        pendingAfterWiFi = nil
         if let ssid = cameraSSID {
             NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
         }
@@ -342,30 +355,96 @@ final class CameraController: NSObject, ObservableObject {
 
     private func startSession(key: Int, token: String) {
         guard let protocolVersion = protocolVersion else { return }
-        statusText = "正在解锁相机 WiFi…"
+        statusText = "正在建立蓝牙待机连接…"
         let crc = CRC32.checksum("1\(key)\(token)")
         writeBLE("41106da4", "\(protocolVersion),\(key),\(crc)")
     }
 
-    /// session 写成功后：订阅事件、同步时钟、读 WiFi 凭据。
-    /// 注意不写 ad "3"（遥控模式），那一步移到用户点「开始取景」时，避免锁相机。
+    /// session 写成功后进 BLE 待机：只订阅事件、同步时钟，
+    /// 不读 a6、不写 a5 开 WiFi、不写 ad "3" 遥控——实测开 WiFi 热点本身
+    /// 就把相机锁在「Wi-Fi已连接」界面。原包 strings 只有 DA0/DA7/DD9，
+    /// 推断原版平时只 BLE 待机，相机选图发送（事件通知）或用户点接收时
+    /// 才临时开 WiFi 传输，传完关热点，相机界面平时正常操作。
     private func afterSessionStarted() {
         if let peripheral = peripheral {
             if let af = characteristic("41106daf") { peripheral.setNotifyValue(true, for: af) }
             if let ae = characteristic("41106dae") { peripheral.setNotifyValue(true, for: ae) }
+            if let a7 = characteristic("41106da7") { peripheral.setNotifyValue(true, for: a7) }
         }
         if characteristic("41106dac") != nil {
             let localSeconds = Int(Date().timeIntervalSince1970) + TimeZone.current.secondsFromGMT()
             writeBLE("41106dac", "\(localSeconds)")
         }
+        enterStandby()
+    }
+
+    /// BLE 待机：不开 WiFi，相机不锁，可正常选照片/动图发送。
+    private func enterStandby() {
+        isBusy = false
+        isLive = true
+        isRemoteOn = false
+        isRemotePaused = false
+        isWiFiOn = false
+        wifiOpening = false
+        pendingAfterWiFi = nil
+        idlePolls = 0
+        receiveModeOn = true // 已武装：相机事件或点「接收图片」即临时开 WiFi 收
+        seenPhotoKeys = Set(UserDefaults.standard.stringArray(forKey: Keys.seenFiles) ?? [])
+        receiveBaselineDone = UserDefaults.standard.bool(forKey: Keys.baselineDone)
+        statusText = "待机中（相机可正常操作）：相机上选照片/动图发送，或点「接收图片」"
+        receiveStatusText = "待机自动接收已开（已收到 \(receivedCount) 个），传输时相机短暂锁定，传完自动解锁"
+    }
+
+    /// 临时开 WiFi 传输：读 a6 凭据 -> 写 a5 ON -> 加入 -> HTTP 就绪后执行 action。
+    /// 已在 WiFi 上则直接执行。开 WiFi 期间相机屏幕锁定，属预期，传完关掉。
+    private func openWiFiForTransfer(_ action: @escaping () -> Void) {
+        guard isLive else { return }
+        if isWiFiOn { action(); return }
+        pendingAfterWiFi = action
+        guard !wifiOpening else { return }
+        wifiOpening = true
+        idlePolls = 0
+        statusText = "正在打开相机 WiFi 准备传输…（相机屏幕将短暂锁定）"
         readBLE("41106da6")
+    }
+
+    /// 传完关 WiFi 回待机：先发固件命令 CloseAP 关热点（尽力而为，热点关了
+    /// 响应可能回不来），再移除手机的 hotspot 配置，相机解锁回正常界面。
+    private func closeWiFiToStandby() {
+        guard isWiFiOn || wifiOpening else { return }
+        let ssid = cameraSSID
+        isWiFiOn = false
+        wifiOpening = false
+        pendingAfterWiFi = nil
+        idlePolls = 0
+        pollInFlight = false
+        receiveTimer?.invalidate()
+        receiveTimer = nil
+        sendCommand("CloseAP", params: [:]) { _ in }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            if let ssid = ssid {
+                NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+            }
+            guard let self = self, self.isLive, !self.isRemoteOn else { return }
+            self.statusText = "待机中（相机可正常操作）：相机上选照片/动图发送，或点「接收图片」"
+            self.receiveStatusText = "待机自动接收已开（已收到 \(self.receivedCount) 个），传输时相机短暂锁定，传完自动解锁"
+        }
+    }
+
+    /// 相机事件/用户点接收触发一次传输会话。
+    func triggerReceive() {
+        guard isLive, !isRemoteOn else { return }
+        receiveModeOn = true
+        openWiFiForTransfer { [weak self] in self?.pollForNewPhotos() }
     }
 
     // MARK: - WiFi 加入与遥控启动
 
     private func joinCameraWiFi() {
         guard let ssid = cameraSSID, let password = cameraPassword else {
-            fail("没拿到相机 WiFi 名称/密码")
+            wifiOpening = false
+            pendingAfterWiFi = nil
+            statusText = "没拿到相机 WiFi 名称/密码，仍在待机（相机可正常操作）"
             return
         }
         statusText = "正在加入相机 WiFi「\(ssid)」…"
@@ -377,7 +456,9 @@ final class CameraController: NSObject, ObservableObject {
                 if let error = error as NSError?,
                    !(error.domain == NEHotspotConfigurationErrorDomain
                      && error.code == NEHotspotConfigurationError.alreadyAssociated.rawValue) {
-                    self.fail("加入相机 WiFi 失败：\(error.localizedDescription)。可手动到系统设置连接「\(ssid)」，再点连接重试")
+                    self.wifiOpening = false
+                    self.pendingAfterWiFi = nil
+                    self.statusText = "加入相机 WiFi 失败：\(error.localizedDescription)。仍在待机，可手动到系统设置连接「\(ssid)」后点「接收图片」重试"
                     return
                 }
                 self.waitForCameraHTTP(attemptsLeft: 15)
@@ -390,31 +471,30 @@ final class CameraController: NSObject, ObservableObject {
         sendCommand("GetCameraStatus", params: [:]) { [weak self] success in
             guard let self = self else { return }
             if success {
-                self.enterReceiveMode()
+                self.isWiFiOn = true
+                self.wifiOpening = false
+                self.idlePolls = 0
+                let action = self.pendingAfterWiFi
+                self.pendingAfterWiFi = nil
+                if let action = action { action() } else { self.pollForNewPhotos() }
             } else if attemptsLeft > 0 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                     self.waitForCameraHTTP(attemptsLeft: attemptsLeft - 1)
                 }
             } else {
-                self.fail("连不上相机（192.168.0.10）。确认手机已连上相机 WiFi，且没有其他设备先连了相机")
+                self.closeWiFiToStandby()
+                self.statusText = "连不上相机（192.168.0.10），已回待机。确认没有其他设备先连了相机，再点「接收图片」重试"
             }
         }
-    }
-
-    /// 连接成功默认进接收模式：不发 RCStartRemoteCtl，相机不锁死，
-    /// 相机上可正常选照片/动图发送，手机自动接收进相册。
-    private func enterReceiveMode() {
-        isBusy = false
-        isLive = true
-        isRemoteOn = false
-        isRemotePaused = false
-        statusText = "已连接，接收中（相机可正常操作，选照片/动图发送即可）"
-        setReceiveMode(true)
     }
 
     /// 用户点「开始取景」才进遥控模式（此时相机屏幕锁定属正常）。
     func enterLiveView() {
         guard isLive, !isRemoteOn else { return }
+        guard isWiFiOn else {
+            openWiFiForTransfer { [weak self] in self?.enterLiveView() }
+            return
+        }
         statusText = "正在启动实时取景…"
         if characteristic("41106dad") != nil {
             writeBLE("41106dad", "3")
@@ -440,7 +520,8 @@ final class CameraController: NSObject, ObservableObject {
                 }
             } else {
                 self.stopUDP()
-                self.statusText = "启动取景失败，仍在接收模式（相机可正常操作）"
+                self.closeWiFiToStandby()
+                self.statusText = "启动取景失败，已回待机（相机可正常操作）"
             }
         }
     }
@@ -453,8 +534,10 @@ final class CameraController: NSObject, ObservableObject {
         stopUDP()
         frameImage = nil
         externalImageView?.image = nil
-        statusText = "接收中（相机可正常操作，选照片/动图发送即可）"
-        sendCommand("RCStopRemoteCtl", params: [:]) { _ in }
+        statusText = "正在退出取景并关 WiFi…"
+        sendCommand("RCStopRemoteCtl", params: [:]) { [weak self] _ in
+            self?.closeWiFiToStandby()
+        }
     }
 
     // MARK: - HTTP 命令
@@ -713,18 +796,30 @@ final class CameraController: NSObject, ObservableObject {
         guard isLive else { return }
         photosOpen = true
         thumbnailGeneration += 1
-        pauseRemote { [weak self] in self?.loadPhotoPage(reset: true) }
+        if isWiFiOn {
+            pauseRemote { [weak self] in self?.loadPhotoPage(reset: true) }
+        } else {
+            photoStatusText = "正在打开相机 WiFi…（相机屏幕短暂锁定，关掉本页自动解锁）"
+            openWiFiForTransfer { [weak self] in
+                guard let self = self, self.photosOpen else { return }
+                self.pauseRemote { [weak self] in self?.loadPhotoPage(reset: true) }
+            }
+        }
     }
 
     /// 关闭照片页：作废排队中的缩略图，恢复取景（接收模式开着则不恢复）。
     func closePhotos() {
         photosOpen = false
         thumbnailGeneration += 1
-        if downloadingPhotoID == nil { resumeRemoteIfNeeded(force: true) }
+        if isRemoteOn {
+            if downloadingPhotoID == nil { resumeRemoteIfNeeded(force: true) }
+        } else if downloadingPhotoID == nil {
+            closeWiFiToStandby() // 关照片页即关热点，相机解锁
+        }
     }
 
     func loadMorePhotos() {
-        guard isLive, !isLoadingPhotos, canLoadMorePhotos else { return }
+        guard isLive, isWiFiOn, !isLoadingPhotos, canLoadMorePhotos else { return }
         loadPhotoPage(reset: false)
     }
 
@@ -743,6 +838,19 @@ final class CameraController: NSObject, ObservableObject {
             if reset {
                 self.photos = list
                 self.thumbnails.removeAll()
+                // 合并 GetMLFileList：条目标记为动图，列表里能看出哪张是动图
+                self.fetchFileList(start: 1, end: Self.receiveScanLimit,
+                                   command: "GetMLFileList") { [weak self] mlList in
+                    guard let self = self, let mlList = mlList, !mlList.isEmpty else { return }
+                    let mlIDs = Set(mlList.map { $0.id })
+                    self.photos = self.photos.map { photo in
+                        var photo = photo
+                        if mlIDs.contains(photo.id) { photo.fromMLList = true }
+                        return photo
+                    }
+                    let known = Set(self.photos.map { $0.id })
+                    self.photos += mlList.filter { !known.contains($0.id) }
+                }
             } else {
                 let known = Set(self.photos.map { $0.id })
                 self.photos += list.filter { !known.contains($0.id) }
@@ -856,8 +964,15 @@ final class CameraController: NSObject, ObservableObject {
 
     /// 下载 Original 并存入相册。completion(ok, 失败原因)。
     private func downloadOriginal(_ photo: CameraPhoto, completion: @escaping (Bool, String) -> Void) {
-        // 手动下载时若列表里有同名配对文件，按动图整组下载
-        let pair = photos.filter { $0.stem == photo.stem && $0.id != photo.id }
+        // 手动下载按动图整组：同名配对，或相邻编号的异类型文件
+        // （实测列表 JPG 与 MP4 分开出现、编号相邻，如 PC280119.MP4）
+        let pair = photos.filter { other in
+            guard other.id != photo.id else { return false }
+            if other.stem == photo.stem { return true }
+            guard other.isVideo != photo.isVideo,
+                  let a = photo.numericSuffix, let b = other.numericSuffix else { return false }
+            return abs(a - b) <= 1
+        }
         downloadGroup(pair.isEmpty ? [photo] : [photo] + pair, completion: completion)
     }
 
@@ -999,38 +1114,44 @@ final class CameraController: NSObject, ObservableObject {
         UserDefaults.standard.set(Array(seenPhotoKeys), forKey: Keys.seenFiles)
     }
 
-    /// 开关接收模式：连接成功后默认自动开启。
+    /// 开关自动接收：开 = BLE 待机武装并立即触发一次传输会话；
+    /// 关 = 若 WiFi 开着且不在取景/照片页，关热点回待机解锁相机。
     func setReceiveMode(_ on: Bool) {
-        guard on != receiveModeOn else { return }
         if on {
             guard isLive else { return }
             receiveModeOn = true
             seenPhotoKeys = Set(UserDefaults.standard.stringArray(forKey: Keys.seenFiles) ?? [])
             receiveBaselineDone = UserDefaults.standard.bool(forKey: Keys.baselineDone)
             receiveRetryCounts.removeAll()
-            receiveStatusText = "自动接收中：相机点发送或新拍的照片/动图会自动进相册（已收到 \(receivedCount) 个）"
-            pollForNewPhotos()
-            receiveTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
-                self?.pollForNewPhotos()
-            }
+            triggerReceive()
         } else {
             receiveModeOn = false
             receiveTimer?.invalidate()
             receiveTimer = nil
-            receiveStatusText = receivedCount > 0 ? "接收已关闭，本次共收到 \(receivedCount) 个" : "接收已关闭"
+            receiveStatusText = receivedCount > 0 ? "自动接收已关，本次共收到 \(receivedCount) 个" : "自动接收已关"
+            if !isRemoteOn, !photosOpen { closeWiFiToStandby() }
             resumeRemoteIfNeeded()
         }
     }
 
     private func pollForNewPhotos() {
-        guard receiveModeOn, isLive, !pollInFlight, downloadingPhotoID == nil, !photosOpen else { return }
+        guard receiveModeOn, isLive, isWiFiOn, !pollInFlight, downloadingPhotoID == nil, !photosOpen else { return }
+        if receiveTimer == nil {
+            receiveTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
+                self?.pollForNewPhotos()
+            }
+        }
         pollInFlight = true
         fetchFileList(start: 1, end: Self.receiveScanLimit) { [weak self] list in
             guard let self = self else { return }
             guard self.receiveModeOn else { self.pollInFlight = false; return }
             guard let list = list else {
                 self.pollInFlight = false
-                self.receiveStatusText = "自动接收中：读取相机文件失败，稍后自动重试（已收到 \(self.receivedCount) 个）"
+                self.idlePolls += 1
+                self.receiveStatusText = "传输中：读取相机文件失败，稍后自动重试（已收到 \(self.receivedCount) 个）"
+                if self.idlePolls >= 3, !self.isRemoteOn, !self.photosOpen {
+                    self.closeWiFiToStandby()
+                }
                 return
             }
             self.fetchFileList(start: 1, end: Self.receiveScanLimit,
@@ -1050,7 +1171,8 @@ final class CameraController: NSObject, ObservableObject {
             receiveBaselineDone = true
             UserDefaults.standard.set(true, forKey: Keys.baselineDone)
         }
-        // 合并两表并按 stem 配对（同名 JPG+MP4/MOV 为一组动图）
+        // 合并两表，union-find 分组：同名 stem、ML 条目给出的 pairedPath、
+        // 以及 ML 相关条目相邻编号的异类型文件（JPG/MP4 分开出现时）为一组动图。
         var byID: [String: CameraPhoto] = [:]
         for photo in fileList + mlList {
             if byID[photo.id] == nil || photo.fromMLList { byID[photo.id] = photo }
@@ -1061,24 +1183,67 @@ final class CameraController: NSObject, ObservableObject {
                 if byID[mate.id] == nil { byID[mate.id] = mate }
             }
         }
+        let all = Array(byID.values)
+        var parent: [String: String] = [:]
+        func find(_ id: String) -> String {
+            var root = id
+            while let next = parent[root], next != root { root = next }
+            return root
+        }
+        func union(_ a: String, _ b: String) {
+            let ra = find(a), rb = find(b)
+            if ra != rb { parent[ra] = rb }
+        }
+        for photo in all { parent[photo.id] = photo.id }
+        for photo in all {
+            for other in all where other.id > photo.id {
+                if other.stem == photo.stem { union(photo.id, other.id); continue }
+                if photo.pairedPath == other.path || other.pairedPath == photo.path {
+                    union(photo.id, other.id); continue
+                }
+                // 相邻编号异类型：仅当至少一方来自 ML 列表，避免误配普通连拍
+                if (photo.fromMLList || other.fromMLList),
+                   photo.isVideo != other.isVideo,
+                   let a = photo.numericSuffix, let b = other.numericSuffix,
+                   abs(a - b) <= 1 {
+                    union(photo.id, other.id)
+                }
+            }
+        }
         var groups: [String: [CameraPhoto]] = [:]
-        for photo in byID.values { groups[photo.stem, default: []].append(photo) }
+        for photo in all { groups[find(photo.id), default: []].append(photo) }
+        // 组内有未接收文件才整组下载（含已登记的配对成员，保证动图整组进相册）
         let freshGroups = groups.values.filter { group in
             group.contains {
                 !seenPhotoKeys.contains($0.id) && (receiveRetryCounts[$0.id] ?? 0) < 3
             }
         }.sorted { ($0.first?.date ?? "") < ($1.first?.date ?? "") }
         if freshGroups.isEmpty {
-            receiveStatusText = "自动接收中：相机点发送或新拍的照片/动图会自动进相册（已收到 \(receivedCount) 个）"
+            idlePolls += 1
+            receiveStatusText = "传输中：暂无新文件（已收到 \(receivedCount) 个）"
+            if idlePolls >= 2, !isRemoteOn, !photosOpen {
+                // 传完/无新文件：关 WiFi 回待机，相机解锁
+                receiveTimer?.invalidate()
+                receiveTimer = nil
+                closeWiFiToStandby()
+            }
             return
         }
+        idlePolls = 0
         receiveGroups(freshGroups)
     }
 
     /// 逐组串行下载到相册；下载期间暂停取景，全部下完自动恢复。
     private func receiveGroups(_ queue: [[CameraPhoto]]) {
         guard receiveModeOn, let group = queue.first else {
-            resumeRemoteIfNeeded(force: true)
+            if isRemoteOn {
+                resumeRemoteIfNeeded(force: true)
+            } else if isWiFiOn {
+                // 下完再轮询确认无新文件，idle 计数够了自动关 WiFi 解锁
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                    self?.pollForNewPhotos()
+                }
+            }
             return
         }
         pauseRemote { [weak self] in
@@ -1124,6 +1289,10 @@ final class CameraController: NSObject, ObservableObject {
         isBusy = false
         isLive = false
         isRemoteOn = false
+        isWiFiOn = false
+        wifiOpening = false
+        pendingAfterWiFi = nil
+        idlePolls = 0
         frameImage = nil
         externalImageView?.image = nil
         receiveTimer?.invalidate()
@@ -1270,7 +1439,9 @@ extension CameraController: CBPeripheralDelegate {
             // "<SSID>,<8位密码>"
             let parts = value.split(separator: ",", maxSplits: 1).map(String.init)
             guard parts.count == 2 else {
-                fail("相机 WiFi 信息无法解析：\(value)")
+                wifiOpening = false
+                pendingAfterWiFi = nil
+                statusText = "相机 WiFi 信息无法解析，仍在待机（相机可正常操作）"
                 return
             }
             cameraSSID = parts[0].trimmingCharacters(in: .whitespaces)
@@ -1278,12 +1449,20 @@ extension CameraController: CBPeripheralDelegate {
             writeBLE("41106da5", "ON") // 打开相机 WiFi
 
         case "41106daf":
-            // 相机事件 "ac,<n>"，3/7/8/9 表示遥控会话结束
+            // 相机事件 "ac,<n>"。协议文档：3/7/8/9 结束遥控会话。
+            // 待机时收到事件推断为相机选图发送/状态变化，触发临时开 WiFi 接收
+            // （防抖 10 秒；事件码含义未真机验证，状态文案带码便于定位）。
             if value.hasPrefix("ac,") {
                 let code = value.dropFirst(3).trimmingCharacters(in: .whitespacesAndNewlines)
-                if ["3", "7", "8", "9"].contains(code), isLive {
+                if isRemoteOn, ["3", "7", "8", "9"].contains(code) {
                     disconnect()
                     statusText = "相机结束了遥控会话"
+                } else if isLive, !isRemoteOn, receiveModeOn,
+                          !isWiFiOn, !wifiOpening,
+                          Date().timeIntervalSince(lastEventTrigger) > 10 {
+                    lastEventTrigger = Date()
+                    statusText = "收到相机事件 ac,\(code)，打开 WiFi 接收…"
+                    triggerReceive()
                 }
             }
 
@@ -1316,7 +1495,9 @@ extension CameraController: CBPeripheralDelegate {
         case "41106da5":
             // WiFi 已打开，等相机 AP 起来再加入
             if let error = error {
-                fail("打开相机 WiFi 失败：\(error.localizedDescription)")
+                wifiOpening = false
+                pendingAfterWiFi = nil
+                statusText = "打开相机 WiFi 失败：\(error.localizedDescription)。仍在待机（相机可正常操作）"
                 return
             }
             statusText = "相机 WiFi 已打开，准备加入…"
